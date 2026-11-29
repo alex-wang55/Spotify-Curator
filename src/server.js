@@ -11,6 +11,7 @@ const { hashPassword, verifyPassword, startSession, endSession, loadUser, requir
 const spotify = await import('./spotify.js');
 const { createDemoClient } = await import('./demo.js');
 const engine = await import('./engine.js');
+const genreLookup = await import('./genres.js');
 
 const app = express();
 app.set('trust proxy', 'loopback');
@@ -146,13 +147,43 @@ async function clientFor(userId) {
 }
 
 const PROFILE_TTL = 15 * 60_000;
+
+// Background genre lookups, one per user: { done, total, source, builtAt }.
+const genreJobs = new Map();
+const genreCooldown = new Map(); // userId -> time a failed job may be retried
+const REBUILD_EVERY = 12; // rebuild the profile after this many new lookups, so results fill in as they arrive
+
+function startGenreJob(userId, artists) {
+  if (genreJobs.has(userId) || (genreCooldown.get(userId) || 0) > Date.now()) return;
+  const job = { done: 0, total: artists.length, source: genreLookup.sourceName(), builtAt: 0 };
+  genreJobs.set(userId, job);
+  genreLookup.lookupMany(artists, () => job.done++)
+    .catch((err) => {
+      console.error(err.message);
+      genreCooldown.set(userId, Date.now() + 10 * 60_000);
+    })
+    .finally(() => {
+      genreJobs.delete(userId);
+      db.prepare('DELETE FROM profile_cache WHERE user_id = ?').run(userId); // next request picks up the new genres
+    });
+}
+
 async function profileFor(userId, client, force = false) {
+  const job = genreJobs.get(userId);
+  if (job && job.done - job.builtAt >= REBUILD_EVERY) force = true;
   const cached = db.prepare('SELECT json, fetched_at FROM profile_cache WHERE user_id = ?').get(userId);
   if (cached && !force && Date.now() - cached.fetched_at < PROFILE_TTL) return JSON.parse(cached.json);
-  const profile = await engine.buildProfile(client);
+  const profile = await engine.buildProfile(client, { genresFor: genreLookup.cached });
+  if (job) job.builtAt = job.done;
+  if (profile.missingArtists.length) startGenreJob(userId, profile.missingArtists);
   db.prepare('INSERT OR REPLACE INTO profile_cache (user_id, json, fetched_at) VALUES (?, ?, ?)')
     .run(userId, JSON.stringify(profile), Date.now());
   return profile;
+}
+
+function enrichStatus(userId) {
+  const job = genreJobs.get(userId);
+  return job ? { running: true, done: job.done, total: job.total, source: job.source } : null;
 }
 
 const requireSpotify = wrap(async (req, res, next) => {
@@ -164,7 +195,7 @@ const requireSpotify = wrap(async (req, res, next) => {
 // ---------- Analysis & discovery ----------
 app.get('/api/profile', requireUser, requireSpotify, wrap(async (req, res) => {
   const profile = await profileFor(req.user.id, req.spotify, req.query.refresh === '1');
-  res.json(engine.publicProfile(profile));
+  res.json({ ...engine.publicProfile(profile), enrich: enrichStatus(req.user.id) });
 }));
 
 app.get('/api/recommendations', requireUser, requireSpotify, wrap(async (req, res) => {

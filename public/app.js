@@ -144,7 +144,43 @@ async function refreshData() {
   $(`#view-${state.view}`).innerHTML = loading('Pulling fresh data from Spotify');
   state.profile = await api('/api/profile?refresh=1').catch(handleError);
   switchView(state.view);
+  watchEnrich();
   toast('Your data is up to date');
+}
+
+// ---------- background genre lookup (Spotify no longer shares genres with new apps) ----------
+let enrichTimer = null;
+function renderEnrichNote() {
+  const e = state.profile?.enrich;
+  const note = $('#enrichNote');
+  if (!e?.running) { note.classList.add('hidden'); return; }
+  note.classList.remove('hidden');
+  const pctDone = e.total ? Math.round((e.done / e.total) * 100) : 0;
+  note.innerHTML = `<div class="eq"><i></i><i></i><i></i><i></i></div>
+    <div><b>Finding your genres… ${e.done} of ${e.total} artists</b>
+    <p>Spotify doesn't share genres with new apps, so we're looking your artists up on ${esc(e.source)}. This only happens once, and the page fills in as results arrive.</p>
+    <div class="tr"><i style="width:${pctDone}%"></i></div></div>`;
+}
+function watchEnrich() {
+  clearTimeout(enrichTimer);
+  renderEnrichNote();
+  if (!state.profile?.enrich?.running) return;
+  enrichTimer = setTimeout(async () => {
+    const next = await api('/api/profile').catch(() => null);
+    if (!next) return watchEnrich();
+    const changed = next.genres.length !== state.profile.genres.length || next.generatedAt !== state.profile.generatedAt;
+    state.profile = next;
+    if (changed) {
+      // New genres arrived: redraw the current page and let the others rebuild when opened.
+      state.genres = null;
+      $$('.view').forEach((v) => { if (v.id !== `view-${state.view}` || state.view !== 'discover') delete v.dataset.ready; });
+      if (state.view !== 'discover') {
+        const y = scrollY;
+        switchView(state.view).then(() => scrollTo(0, y));
+      }
+    }
+    watchEnrich();
+  }, 3000);
 }
 
 function handleError(err) {
@@ -180,6 +216,7 @@ async function switchView(view) {
     el.innerHTML = loading('Analyzing your listening');
     state.profile = await api('/api/profile').catch(handleError);
     if (!state.profile) return (el.innerHTML = '');
+    watchEnrich();
   }
   if (view === 'overview') renderOverview(el);
   if (view === 'discover' && !el.dataset.ready) renderDiscover(el);

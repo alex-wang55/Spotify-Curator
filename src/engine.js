@@ -84,7 +84,9 @@ function genreShares(artists) {
 }
 
 // ---------- analysis ----------
-export async function buildProfile(client) {
+// genresFor(artistId) returns cached genres for an artist (array), or null if never looked up.
+// Used when Spotify returns artists without genre tags.
+export async function buildProfile(client, { genresFor = () => null } = {}) {
   const [me, ...results] = await Promise.all([
     safe(client.me(), {}),
     ...Object.values(RANGES).map((r) => client.topArtists(r)),
@@ -100,6 +102,18 @@ export async function buildProfile(client) {
     };
   });
   const recentItems = results[6]?.items || [];
+
+  // Fill in genres Spotify left out, and note which artists still need a lookup
+  // (most important first: 6 months, then 4 weeks, then all time, by rank).
+  const missing = new Map();
+  for (const k of ['medium', 'short', 'long']) {
+    for (const a of ranges[k].artists) {
+      if (a.genres.length) continue;
+      const found = genresFor(a.id);
+      if (found) a.genres = found;
+      else if (!missing.has(a.id)) missing.set(a.id, { id: a.id, name: a.name });
+    }
+  }
 
   // Weighted genre totals across all time ranges.
   const weights = new Map();
@@ -173,6 +187,7 @@ export async function buildProfile(client) {
     },
     knownArtistIds,
     knownTrackIds,
+    missingArtists: [...missing.values()],
   };
 }
 
@@ -192,7 +207,7 @@ function personality(diversity, mainstream, genreCount) {
 }
 
 export function publicProfile(p) {
-  const { knownArtistIds, knownTrackIds, ...rest } = p;
+  const { knownArtistIds, knownTrackIds, missingArtists, ...rest } = p;
   return rest;
 }
 

@@ -640,3 +640,15 @@ kbd {
 }
 
 .sec-l .seg button { padding: 0 9px; white-space: nowrap; }
+
+/* ---------- genre lookup progress ---------- */
+.enrich {
+  display: grid; grid-template-columns: auto 1fr; gap: 16px; align-items: center; margin-bottom: 24px;
+  padding: 16px 20px; border-radius: 16px; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-sm);
+  animation: viewIn .45s var(--ease);
+}
+.enrich .eq { height: 22px; }
+.enrich b { display: block; font-size: 14.5px; }
+.enrich p { margin: 2px 0 10px; font-size: 13.5px; color: var(--text-2); }
+.enrich .tr { height: 4px; border-radius: 9px; background: var(--surface-3); overflow: hidden; }
+.enrich .tr i { display: block; height: 100%; background: var(--ink); border-radius: 9px; transition: width .6s var(--ease); }
