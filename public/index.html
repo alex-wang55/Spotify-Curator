@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deep Cuts — hear what your taste is missing</title>
+  <meta name="theme-color" content="#f5f2ec">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <nav class="land-nav">
+    <a class="brand" href="/"><span class="mark"></span><span>Deep Cuts</span></a>
+    <div class="links">
+      <button class="btn plain sm" data-goto="login">Log in</button>
+      <button class="btn dark sm" data-goto="signup">Get started</button>
+    </div>
+  </nav>
+
+  <div class="land">
+    <section>
+      <h1 class="rv">Hear what your taste is missing.</h1>
+      <p class="lede rv">Connect Spotify and Deep Cuts maps what you really listen to, then finds the artists and whole genres sitting just outside your rotation.</p>
+      <div class="land-cta rv">
+        <button class="btn dark lg" data-goto="signup">Get started, it's free</button>
+        <span class="t3">Read-only Spotify access</span>
+      </div>
+      <div class="trio rv">
+        <div><b>Your sound, mapped</b><span>Genres, eras and listening hours, plus how your taste is shifting.</span></div>
+        <div><b>Picks, not playlists</b><span>Only artists you haven't played, from familiar to wild.</span></div>
+        <div><b>145 genres to explore</b><span>See the corners of music you've never been to.</span></div>
+      </div>
+    </section>
+
+    <section class="stage">
+      <div class="fan" id="fan" aria-hidden="true"></div>
+      <div class="auth" id="auth">
+        <div class="switch" role="tablist" id="switch" data-mode="signup">
+          <span class="pill"></span>
+          <button role="tab" aria-selected="true" data-mode="signup">Sign up</button>
+          <button role="tab" aria-selected="false" data-mode="login">Log in</button>
+        </div>
+        <h2 id="authTitle">Create your account</h2>
+        <p class="sub" id="authSub">Free, and takes about ten seconds.</p>
+        <form id="authForm" novalidate>
+          <div class="collapse" id="nameWrap"><div>
+            <div class="field"><label for="name">Name</label><input id="name" name="name" autocomplete="nickname" maxlength="60" placeholder="What should we call you?"></div>
+          </div></div>
+          <div class="field"><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="email" placeholder="you@example.com" required></div>
+          <div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="new-password" minlength="8" placeholder="At least 8 characters" required></div>
+          <p class="error" id="authError" role="alert"></p>
+          <button class="btn dark" type="submit" id="authSubmit">Create account</button>
+        </form>
+        <p class="fine">Read-only access to Spotify. We never post or change anything.</p>
+      </div>
+    </section>
+  </div>
+
+  <script type="module">
+    import { sleeve } from '/sleeve.js';
+
+    document.getElementById('fan').innerHTML = ['Afterglow', 'Night Bus', 'Postcards', 'Blue Hour']
+      .map((n) => `<div class="sl">${sleeve(n, false)}</div>`).join('');
+
+    document.querySelectorAll('.rv').forEach((el, i) => {
+      el.style.setProperty('--d', `${i * 80 + 60}ms`);
+      requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('in')));
+    });
+
+    const form = document.getElementById('authForm');
+    const err = document.getElementById('authError');
+    const submit = document.getElementById('authSubmit');
+    const sw = document.getElementById('switch');
+    const copy = {
+      signup: ['Create your account', 'Free, and takes about ten seconds.', 'Create account', 'new-password'],
+      login: ['Welcome back', 'Log in to see your latest picks.', 'Log in', 'current-password'],
+    };
+    let mode = 'signup';
+
+    function setMode(m) {
+      mode = m;
+      sw.dataset.mode = m;
+      sw.querySelectorAll('button').forEach((t) => t.setAttribute('aria-selected', String(t.dataset.mode === m)));
+      const [title, sub, label, ac] = copy[m];
+      document.getElementById('authTitle').textContent = title;
+      document.getElementById('authSub').textContent = sub;
+      submit.textContent = label;
+      document.getElementById('password').autocomplete = ac;
+      document.getElementById('nameWrap').classList.toggle('shut', m === 'login');
+      err.textContent = '';
+    }
+    sw.querySelectorAll('button').forEach((tab) => tab.addEventListener('click', () => setMode(tab.dataset.mode)));
+    document.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('click', () => {
+      setMode(b.dataset.goto);
+      document.getElementById(b.dataset.goto === 'login' ? 'email' : 'name').focus();
+    }));
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      submit.disabled = true;
+      const body = Object.fromEntries(new FormData(form));
+      try {
+        const res = await fetch(`/api/${mode}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Something went wrong.');
+        location.href = '/app';
+      } catch (ex) {
+        err.textContent = ex.message;
+        submit.disabled = false;
+        document.getElementById('auth').animate(
+          [{ transform: 'translateX(0)' }, { transform: 'translateX(-6px)' }, { transform: 'translateX(6px)' }, { transform: 'translateX(0)' }],
+          { duration: 280, easing: 'ease-out' });
+      }
+    });
+  </script>
+</body>
+</html>

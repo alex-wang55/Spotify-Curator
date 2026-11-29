@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Deep Cuts</title>
+  <meta name="theme-color" content="#f5f2ec">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="side">
+      <a class="brand" href="/app"><span class="mark"></span><span>Deep Cuts</span></a>
+
+      <button class="side-search hidden" id="cmdBtn" aria-label="Search genres and pages">
+        <svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <span>Search</span><kbd id="cmdKbd">Ctrl K</kbd>
+      </button>
+      <span class="side-label hidden" id="navLabel">Library</span>
+      <nav class="nav hidden" id="nav" role="tablist">
+        <span class="ind" id="navInd"></span>
+        <button role="tab" data-view="overview" aria-selected="true">
+          <svg class="i" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span>My listening</span></button>
+        <button role="tab" data-view="discover" aria-selected="false">
+          <svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg><span>For you</span></button>
+        <button role="tab" data-view="explore" aria-selected="false">
+          <svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg><span>Explore genres</span></button>
+      </nav>
+
+      <div class="side-foot">
+        <div class="menu hidden" id="accountMenu">
+          <button id="refreshBtn" class="hidden"><svg class="i" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>Refresh Spotify data</button>
+          <button id="disconnectBtn" class="hidden"><svg class="i" viewBox="0 0 24 24"><path d="M9 15l6-6M10 6l1-1a4 4 0 0 1 6 6l-1 1M14 18l-1 1a4 4 0 0 1-6-6l1-1"/></svg>Disconnect Spotify</button>
+          <button id="logoutBtn"><svg class="i" viewBox="0 0 24 24"><path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/></svg>Log out</button>
+          <hr>
+          <button id="deleteBtn" class="danger"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>Delete account</button>
+        </div>
+        <button class="me-chip" id="accountBtn" aria-haspopup="true" aria-expanded="false">
+          <span class="avatar" id="avatar"></span>
+          <span class="txt"><div class="nm" id="meName"></div><div class="sp" id="meSpotify"></div></span>
+        </button>
+      </div>
+    </aside>
+
+    <main>
+      <div id="banner" class="banner hidden" role="alert"></div>
+
+      <section id="connectView" class="connect hidden">
+        <div>
+          <h1 class="rv">Connect Spotify to get started</h1>
+          <p class="rv">We'll look at your top artists, top tracks and recent plays to build your profile.</p>
+          <ul class="checks rv">
+            <li>Read-only: we never post, follow or edit playlists</li>
+            <li>Disconnect any time from your account menu</li>
+            <li>Your data stays on this server</li>
+          </ul>
+          <div class="actions rv">
+            <a class="btn dark lg" id="connectBtn" href="/auth/spotify">Connect Spotify</a>
+            <button class="btn lg" id="demoBtn">Try with demo data</button>
+          </div>
+          <p class="note rv" id="connectNote"></p>
+        </div>
+        <div class="preview-stack" id="previewStack" aria-hidden="true"></div>
+      </section>
+
+      <section id="view-overview" class="view hidden"></section>
+      <section id="view-discover" class="view hidden"></section>
+      <section id="view-explore" class="view hidden"></section>
+    </main>
+  </div>
+
+  <div id="drawerRoot"></div>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

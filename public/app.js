@@ -1,0 +1,651 @@
+import { sleeve } from '/sleeve.js';
+
+// =========================================================
+// helpers
+// =========================================================
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pct = (x) => `${Math.round(x * 100)}%`;
+const safeUrl = (u) => (typeof u === 'string' && u.startsWith('https://') ? u : null);
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const KIND = {
+  comfort: { c: 'var(--comfort)', label: 'Genres you love' },
+  adjacent: { c: 'var(--adjacent)', label: 'Neighbouring genres' },
+  wildcard: { c: 'var(--wildcard)', label: 'Wildcards' },
+};
+
+const icon = {
+  play: '<svg class="i" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>',
+  stop: '<svg class="i" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/></svg>',
+  x: '<svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  out: '<svg class="i" viewBox="0 0 24 24"><path d="M7 17 17 7M8 7h9v9"/></svg>',
+  search: '<svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+  shuffle: '<svg class="i" viewBox="0 0 24 24"><path d="M3 7h3c5 0 7 10 12 10h3M3 17h3c2 0 3.3-1.6 4.5-3.5M13.5 10.5C14.7 8.6 16 7 18 7h3M18 4l3 3-3 3M18 14l3 3-3 3"/></svg>',
+  refresh: '<svg class="i" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>',
+};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: opts.body ? { 'Content-Type': 'application/json' } : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.data = data; err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+const post = (path, body = {}) => api(path, { method: 'POST', body: JSON.stringify(body) });
+
+function toast(msg) {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 2700);
+}
+function showBanner(msg) {
+  const b = $('#banner');
+  b.textContent = msg;
+  b.classList.toggle('hidden', !msg);
+}
+const loading = (label) => `<div class="loading"><div class="eq"><i></i><i></i><i></i><i></i></div><div>${esc(label)}</div></div>`;
+const art = (url, name, label = true) => (safeUrl(url) ? `<img src="${esc(url)}" alt="" loading="lazy">` : sleeve(name, label));
+
+// ---------- motion ----------
+function countUp(el) {
+  const target = Number(el.dataset.count);
+  if (!Number.isFinite(target) || reduceMotion) return (el.textContent = el.dataset.count);
+  const start = performance.now(), dur = 1100;
+  const tick = (now) => {
+    const t = Math.min(1, (now - start) / dur);
+    el.textContent = Math.round(target * (1 - Math.pow(1 - t, 3)));
+    if (t < 1) requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+const io = new IntersectionObserver((entries) => entries.forEach((e) => {
+  if (!e.isIntersecting) return;
+  const el = e.target;
+  el.classList.add('in');
+  $$('[data-count]', el).forEach(countUp);
+  io.unobserve(el);
+}), { threshold: 0.1 });
+function reveal(root) {
+  $$('.rv', root).forEach((n, i) => { n.style.setProperty('--d', `${Math.min(i, 8) * 60}ms`); io.observe(n); });
+}
+
+// =========================================================
+// state & boot
+// =========================================================
+const state = { me: null, profile: null, range: 'medium', adventure: 40, view: 'overview', genres: null, dismissed: new Set() };
+
+async function boot() {
+  const params = new URLSearchParams(location.search);
+  if (params.get('error')) { showBanner(params.get('error')); history.replaceState(null, '', '/app'); }
+  state.me = await api('/api/me');
+  if (!state.me.user) return (location.href = '/');
+  renderAccount();
+  if (!state.me.spotify.connected) return showConnect();
+  $('#nav').classList.remove('hidden');
+  $('#navLabel').classList.remove('hidden');
+  $('#cmdBtn').classList.remove('hidden');
+  state.ready = true;
+  const fromHash = location.hash.slice(1);
+  switchView(['overview', 'discover', 'explore'].includes(fromHash) ? fromHash : 'overview');
+}
+
+function renderAccount() {
+  const { user, spotify } = state.me;
+  $('#avatar').textContent = (user.name[0] || '?').toUpperCase();
+  $('#meName').textContent = user.name;
+  $('#meSpotify').innerHTML = spotify?.connected ? `<i></i>${esc(spotify.demo ? 'Demo data' : spotify.displayName)}` : 'Spotify not connected';
+  $('#refreshBtn').classList.toggle('hidden', !spotify?.connected);
+  $('#disconnectBtn').classList.toggle('hidden', !spotify?.connected);
+}
+
+function showConnect() {
+  const v = $('#connectView');
+  v.classList.remove('hidden');
+  $('#previewStack').innerHTML = ['Honey', 'Undertow', 'Room Tone'].map((n) => `<div class="sl">${sleeve(n, false)}</div>`).join('');
+  if (!state.me.spotifyConfigured) {
+    const btn = $('#connectBtn');
+    btn.removeAttribute('href');
+    btn.setAttribute('aria-disabled', 'true');
+    btn.style.opacity = '.4';
+    btn.style.pointerEvents = 'none';
+    $('#connectNote').textContent = "Spotify sign-in isn't set up on this server yet (see README.md). Demo data lets you try everything in the meantime.";
+  }
+  reveal(v);
+}
+
+// ---------- account menu ----------
+$('#accountBtn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const menu = $('#accountMenu');
+  menu.classList.toggle('hidden');
+  $('#accountBtn').setAttribute('aria-expanded', String(!menu.classList.contains('hidden')));
+});
+document.addEventListener('click', (e) => { if (!e.target.closest('.side-foot')) $('#accountMenu').classList.add('hidden'); });
+$('#logoutBtn').addEventListener('click', async () => { await post('/api/logout'); location.href = '/'; });
+$('#disconnectBtn').addEventListener('click', async () => { await post('/api/spotify/disconnect'); location.href = '/app'; });
+$('#deleteBtn').addEventListener('click', async () => {
+  if (!confirm('Delete your account and all saved data? This cannot be undone.')) return;
+  await api('/api/account', { method: 'DELETE', body: '{}' });
+  location.href = '/';
+});
+$('#refreshBtn').addEventListener('click', refreshData);
+$('#demoBtn').addEventListener('click', async () => { await post('/api/spotify/demo'); location.href = '/app'; });
+
+async function refreshData() {
+  $('#accountMenu').classList.add('hidden');
+  state.genres = null;
+  $$('.view').forEach((v) => delete v.dataset.ready);
+  $(`#view-${state.view}`).innerHTML = loading('Pulling fresh data from Spotify');
+  state.profile = await api('/api/profile?refresh=1').catch(handleError);
+  switchView(state.view);
+  toast('Your data is up to date');
+}
+
+function handleError(err) {
+  showBanner(err.message);
+  if (err.data?.needsSpotify) location.href = '/app';
+  return null;
+}
+
+// =========================================================
+// navigation
+// =========================================================
+function moveIndicator() {
+  const b = $('#nav [aria-selected="true"]');
+  const ind = $('#navInd');
+  if (!b || !ind) return;
+  ind.style.width = `${b.offsetWidth}px`;
+  ind.style.height = `${b.offsetHeight}px`;
+  ind.style.transform = `translate(${b.offsetLeft}px, ${b.offsetTop}px)`;
+}
+addEventListener('resize', moveIndicator);
+document.fonts?.ready.then(moveIndicator);
+$$('[data-view]').forEach((b) => b.addEventListener('click', () => switchView(b.dataset.view)));
+
+async function switchView(view) {
+  state.view = view;
+  history.replaceState(null, '', `#${view}`);
+  $$('[data-view]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.view === view)));
+  moveIndicator();
+  $$('.view').forEach((v) => v.classList.toggle('hidden', v.id !== `view-${view}`));
+  scrollTo({ top: 0 });
+  const el = $(`#view-${view}`);
+  if (!state.profile) {
+    el.innerHTML = loading('Analyzing your listening');
+    state.profile = await api('/api/profile').catch(handleError);
+    if (!state.profile) return (el.innerHTML = '');
+  }
+  if (view === 'overview') renderOverview(el);
+  if (view === 'discover' && !el.dataset.ready) renderDiscover(el);
+  if (view === 'explore' && !el.dataset.ready) renderExplore(el);
+}
+
+// =========================================================
+// overview
+// =========================================================
+function greeting() {
+  const h = new Date().getHours();
+  return h < 5 ? 'Up late' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+}
+const titleCase = (g) => String(g).replace(/(^|[\s&-])(\p{L})/gu, (m, a, b) => a + b.toUpperCase());
+function isLight(hex) {
+  const n = parseInt(String(hex).replace('#', ''), 16);
+  if (!Number.isFinite(n)) return false;
+  return (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255 > 0.62;
+}
+
+function renderOverview(el) {
+  const p = state.profile, s = p.stats;
+  const famColor = Object.fromEntries(p.families.map((f) => [f.name, f.color]));
+  const maxGenre = p.genres[0]?.share || 1;
+  const first = esc(state.me.user.name.split(' ')[0]);
+  const tint = p.families[0]?.color || '#3049d1';
+  const topGenre = p.genres[0]?.name;
+  const rising = p.shifts.rising[0];
+  const covers = [...p.ranges.short.tracks, ...p.ranges.medium.tracks].slice(0, 3);
+  const r = p.ranges[state.range];
+
+  el.innerHTML = `
+    <div class="page-head rv">
+      <div><h1>${greeting()}, ${first}</h1><p>Your listening report, built from the last 4 weeks, 6 months and all time.</p></div>
+      <button class="btn sm" id="refreshInline">${icon.refresh} Refresh</button>
+    </div>
+
+    <section class="story rv ${isLight(tint) ? 'light' : ''}" style="--tc:${tint};--tf:${isLight(tint) ? 'var(--ink)' : '#fff'}">
+      <div class="art-stack" aria-hidden="true">${covers.map((t) => `<div class="sl">${art(t.image, t.album || t.name, false)}</div>`).join('')}</div>
+      <div class="lbl">Your listener type</div>
+      <h2>${esc(s.personality.title)}</h2>
+      <p class="sent">${topGenre
+        ? `Across <em><span data-count="${s.uniqueArtists}">0</span> artists</em> and <em>${s.uniqueGenres} genres</em>, your sound leans <em>${esc(titleCase(topGenre))}</em>.${rising && rising !== topGenre ? ` Lately you've been drifting toward <em>${esc(titleCase(rising))}</em>.` : ''}`
+        : esc(s.personality.blurb)}</p>
+      <div class="meters">
+        ${meter('Mainstream', s.mainstream)}
+        ${meter('Variety', s.diversity)}
+      </div>
+    </section>
+
+    <div class="secs">
+      <section class="sec rv">
+        <div class="sec-l"><h2>Genres</h2><p>What you play most, ranked. Pick one to dig into it.</p></div>
+        <div class="split">
+          ${p.genres.length ? `<div class="rank">${p.genres.slice(0, 8).map((g, i) => `
+            <button data-genre="${esc(g.name)}" style="--c:${famColor[g.family] || '#a39c90'};--w:${(g.share / maxGenre) * 100}%;--bd:${i * 70 + 150}ms">
+              <span class="n">${String(i + 1).padStart(2, '0')}</span><span class="nm">${esc(g.name)}</span><span class="pc">${pct(g.share)}</span>
+              <span class="tr"><i></i></span>
+            </button>`).join('')}</div>` : `<p class="t2">Spotify didn't share genre tags for your artists.</p>`}
+          <div>
+            <h3 class="sub-h">By family</h3>
+            <div class="pstrip">${p.families.map((f) => `<span title="${esc(f.name)} ${pct(f.share)}" style="--c:${f.color};--w:${f.share}"></span>`).join('')}</div>
+            <div class="fam-list">${p.families.slice(0, 8).map((f) => `<div style="--c:${f.color}"><i></i>${esc(f.name)}<b>${pct(f.share)}</b></div>`).join('')}</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="sec rv">
+        <div class="sec-l"><h2>Artists</h2><p>Who you've had on repeat.</p>${rangeToggle()}</div>
+        <div class="row">${r.artists.slice(0, 15).map((a) => `
+          <a class="artist" ${safeUrl(a.url) ? `href="${esc(a.url)}" target="_blank" rel="noopener"` : ''}>
+            <div class="pic">${art(a.image, a.name, false)}</div>
+            <div class="nm">${esc(a.name)}</div>
+            <div class="meta">${esc(a.genres[0] || '')}</div>
+          </a>`).join('') || '<p class="t2">No top artists for this period yet.</p>'}
+        </div>
+      </section>
+
+      <section class="sec rv">
+        <div class="sec-l"><h2>Tracks</h2><p>Your most played songs, and where your taste is heading.</p>${rangeToggle()}</div>
+        <div class="split">
+          <div class="tlist">${r.tracks.slice(0, 8).map((t, i) => `
+            <a class="trk" ${safeUrl(t.url) ? `href="${esc(t.url)}" target="_blank" rel="noopener"` : ''}>
+              <span class="n">${i + 1}</span>
+              <span class="art">${art(t.image, t.album || t.name, false)}</span>
+              <span style="min-width:0"><div class="t">${esc(t.name)}</div><div class="a">${esc(t.artists.join(', '))}</div></span>
+              <span class="y">${t.year || ''}</span>
+            </a>`).join('') || '<p class="t2">No top tracks for this period yet.</p>'}
+          </div>
+          <div>
+            <h3 class="sub-h">Rising lately</h3>
+            <div class="shift-list" style="margin-bottom:26px">${p.shifts.rising.map((g) => `<button class="up" data-genre="${esc(g)}"><span class="ar">↑</span>${esc(g)}</button>`).join('') || '<p class="t3">Nothing new lately.</p>'}</div>
+            <h3 class="sub-h">Cooling off</h3>
+            <div class="shift-list">${p.shifts.fading.map((g) => `<button class="down" data-genre="${esc(g)}"><span class="ar">↓</span>${esc(g)}</button>`).join('') || '<p class="t3">All steady.</p>'}</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="sec rv">
+        <div class="sec-l"><h2>Habits</h2><p>When you press play, and which decades you go back to.</p></div>
+        <div class="split">
+          ${p.recent.length ? radialClock(p.recent) : '<p class="t2">No recent plays to chart.</p>'}
+          <div>
+            <h3 class="sub-h">Release decades of your top tracks</h3>
+            ${columns(p.decades.map((d) => ({ label: d.decade, value: d.count, title: `${d.decade}: ${d.count} tracks` })))}
+          </div>
+        </div>
+      </section>
+    </div>`;
+
+  $$('[data-range]', el).forEach((b) => b.addEventListener('click', () => {
+    state.range = b.dataset.range;
+    const y = scrollY;
+    renderOverview(el);
+    $$('.rv', el).forEach((n) => n.classList.add('in'));
+    scrollTo(0, y);
+  }));
+  $$('[data-genre]', el).forEach((b) => b.addEventListener('click', () => openGenre(b.dataset.genre)));
+  $('#refreshInline', el).addEventListener('click', refreshData);
+  reveal(el);
+}
+
+function meter(label, value) {
+  if (value === null || value === undefined) return '';
+  return `<div class="meter"><div class="k"><span>${esc(label)}</span><span>${value}/100</span></div><div class="tr"><i style="--w:${value}%"></i></div></div>`;
+}
+
+function rangeToggle() {
+  const opts = [['short', '4 weeks'], ['medium', '6 months'], ['long', 'All time']];
+  return `<span class="seg">${opts.map(([k, l]) => `<button data-range="${k}" aria-pressed="${state.range === k}">${l}</button>`).join('')}</span>`;
+}
+
+function columns(items) {
+  if (!items.length) return '<p class="t2">Not enough data yet.</p>';
+  const max = Math.max(...items.map((i) => i.value)) || 1;
+  return `<div class="cols">${items.map((it, i) => `
+    <div class="c ${it.value === max ? 'top' : ''}" title="${esc(it.title)}"><i style="--h:${(it.value / max) * 100}%;--bd:${i * 30 + 100}ms"></i><span>${esc(it.label)}</span></div>`).join('')}</div>`;
+}
+
+function radialClock(recent) {
+  const hours = new Array(24).fill(0);
+  for (const r of recent) hours[new Date(r.playedAt).getHours()]++;
+  const max = Math.max(...hours) || 1;
+  const peak = hours.indexOf(max);
+  const fmt = (h) => `${h % 12 || 12}${h < 12 ? 'am' : 'pm'}`;
+  const vibe = peak < 5 ? "You're a night owl." : peak < 12 ? "You're a morning listener." : peak < 17 ? 'Afternoons are your time.' : peak < 21 ? "You're an evening listener." : 'Late nights are your time.';
+  const cx = 100, cy = 100, r0 = 44, L = 50;
+  const lines = hours.map((v, h) => {
+    const a = (h / 24) * Math.PI * 2 - Math.PI / 2;
+    const len = v ? 8 + (v / max) * L : 3;
+    const [c, s] = [Math.cos(a), Math.sin(a)];
+    const col = h === peak ? 'var(--tomato)' : v ? 'var(--ink)' : 'var(--surface-3)';
+    return `<line pathLength="1" x1="${(cx + r0 * c).toFixed(1)}" y1="${(cy + r0 * s).toFixed(1)}" x2="${(cx + (r0 + len) * c).toFixed(1)}" y2="${(cy + (r0 + len) * s).toFixed(1)}" stroke="${col}" style="--bd:${h * 25}ms"><title>${fmt(h)}: ${v} plays</title></line>`;
+  }).join('');
+  const labels = [[0, '12a'], [6, '6a'], [12, '12p'], [18, '6p']].map(([h, t]) => {
+    const a = (h / 24) * Math.PI * 2 - Math.PI / 2;
+    return `<text x="${cx + (r0 - 14) * Math.cos(a)}" y="${cy + (r0 - 14) * Math.sin(a)}">${t}</text>`;
+  }).join('');
+  return `<div class="clock">
+    <svg viewBox="0 0 200 200" role="img" aria-label="Plays by hour of day">${lines}${labels}</svg>
+    <div><h3 class="sub-h">Peak listening hour</h3><div class="big">${fmt(peak)}</div><p>${vibe} Based on your last ${recent.length} plays.</p></div>
+  </div>`;
+}
+
+// =========================================================
+// for you
+// =========================================================
+const dialWord = (a) => (a < 20 ? 'Familiar' : a < 45 ? 'Balanced' : a < 70 ? 'Adventurous' : 'Wild card');
+
+function renderDiscover(el) {
+  el.dataset.ready = '1';
+  el.innerHTML = `
+    <div class="page-head rv">
+      <div><h1>For you</h1><p>New songs from artists you haven't listened to yet, picked from your taste profile.</p></div>
+      <button class="btn dark" id="reroll">${icon.shuffle} New picks</button>
+    </div>
+    <div class="panel rv">
+      <div class="dial-h"><b>How adventurous?</b><span id="advWord"><strong>${dialWord(state.adventure)}</strong></span></div>
+      <input type="range" id="adv" min="0" max="100" step="1" value="${state.adventure}" style="--v:${state.adventure}%" aria-label="Adventure level">
+      <div class="ticks"><span>Stay close to home</span><span>Next door</span><span>Surprise me</span></div>
+      <div class="mix" id="mix"></div>
+    </div>
+    <div id="recs"></div>`;
+
+  const adv = $('#adv', el);
+  let t;
+  adv.addEventListener('input', () => {
+    const v = Number(adv.value);
+    adv.style.setProperty('--v', `${v}%`);
+    $('#advWord', el).innerHTML = `<strong>${dialWord(v)}</strong>`;
+    clearTimeout(t);
+    t = setTimeout(() => { state.adventure = v; loadRecs(); }, 450);
+  });
+  $('#reroll', el).addEventListener('click', loadRecs);
+  reveal(el);
+  loadRecs();
+}
+
+async function loadRecs() {
+  const box = $('#recs');
+  box.innerHTML = `<div class="skel">${'<div></div>'.repeat(8)}</div>`;
+  const data = await api(`/api/recommendations?adventure=${state.adventure}`).catch(handleError);
+  if (!data) return (box.innerHTML = '');
+  $('#mix').innerHTML = Object.entries(KIND).map(([k, v]) =>
+    `<span><span class="dot" style="--c:${v.c}"></span><b>${data.mix[k]}</b> ${v.label.toLowerCase()}</span>`).join('');
+  const tracks = data.tracks.filter((t) => !state.dismissed.has(t.id));
+  if (!tracks.length) {
+    box.innerHTML = `<div class="panel empty" style="margin-top:24px">Nothing new came back this time. Try new picks or move the slider.</div>`;
+    return;
+  }
+  box.innerHTML = (data.note ? `<div class="banner" style="margin:24px 0 0;background:var(--surface);border-color:var(--line);color:var(--text-2)">${esc(data.note)}</div>` : '') +
+    `<div class="recs">${tracks.map(recCard).join('')}</div>`;
+  $$('.rec', box).forEach((c, i) => { c.classList.add('rv'); c.style.setProperty('--d', `${Math.min(i, 12) * 45}ms`); io.observe(c); });
+  wireRecs(box);
+}
+
+function recCard(t) {
+  const url = safeUrl(t.url);
+  return `<article class="rec">
+    <div class="cover">
+      ${art(t.image, t.album || t.name)}
+      <button class="x" data-dismiss="${esc(t.id)}" aria-label="Not for me" title="Not for me">${icon.x}</button>
+      ${!t.demo && t.id ? `<button class="play" data-play="${esc(t.id)}" aria-label="Preview ${esc(t.name)}">${icon.play}</button>` : ''}
+    </div>
+    <div class="meta">
+      <div class="title" title="${esc(t.name)}">${esc(t.name)}</div>
+      <div class="by">${esc(t.artists.join(', '))}${t.year ? ` · ${t.year}` : ''}</div>
+      <button class="gtag" data-genre="${esc(t.genre)}"><span class="dot" style="--c:${KIND[t.kind].c}"></span>${esc(t.genre)}</button>
+      <div class="why">${esc(t.reason)}</div>
+      ${url ? `<a class="open" href="${esc(url)}" target="_blank" rel="noopener">Open in Spotify ${icon.out.replace('class="i"', 'class="i" style="width:13px;height:13px"')}</a>` : ''}
+      <div class="player"></div>
+    </div>
+  </article>`;
+}
+
+function embed(id) {
+  return `<iframe src="https://open.spotify.com/embed/track/${encodeURIComponent(id)}?theme=0" allow="autoplay; clipboard-write; encrypted-media; picture-in-picture" loading="lazy" title="Spotify player"></iframe>`;
+}
+
+function wireRecs(root) {
+  $$('[data-play]', root).forEach((b) => b.addEventListener('click', () => {
+    const player = b.closest('.rec').querySelector('.player');
+    const on = !player.innerHTML;
+    player.innerHTML = on ? embed(b.dataset.play) : '';
+    b.innerHTML = on ? icon.stop : icon.play;
+    b.classList.toggle('on', on);
+  }));
+  $$('[data-dismiss]', root).forEach((b) => b.addEventListener('click', () => {
+    state.dismissed.add(b.dataset.dismiss);
+    const card = b.closest('.rec');
+    card.classList.add('gone');
+    setTimeout(() => card.remove(), 300);
+    toast("Got it. We'll skip that one.");
+  }));
+  $$('[data-genre]', root).forEach((b) => b.addEventListener('click', () => openGenre(b.dataset.genre)));
+}
+
+// =========================================================
+// explore
+// =========================================================
+async function renderExplore(el) {
+  el.dataset.ready = '1';
+  el.innerHTML = loading('Loading genres');
+  state.genres = state.genres || await api('/api/genres').catch(handleError);
+  if (!state.genres) return (el.innerHTML = '');
+  const { families, yourOtherGenres } = state.genres;
+  const sorted = families.slice().sort((a, b) => a.yourShare - b.yourShare);
+  const total = families.reduce((n, f) => n + f.genres.length, 0);
+
+  el.innerHTML = `
+    <div class="page-head rv">
+      <div><h1>Explore genres</h1><p>${total} genres across ${families.length} families. Ones you already listen to have a green dot, and the families you've barely touched come first.</p></div>
+      <button class="btn" id="surprise">${icon.shuffle} Surprise me</button>
+    </div>
+    <form class="search rv" id="genreSearch">
+      ${icon.search}
+      <input id="genreInput" placeholder="Search any genre, like vaporwave, zouk or gqom" maxlength="60" aria-label="Genre" autocomplete="off">
+      <button class="btn dark" type="submit">Explore</button>
+    </form>
+    <div class="fam-index">
+      ${sorted.map((f) => `
+        <div class="fam-row rv" style="--c:${f.color}">
+          <div>
+            <h3><i></i>${esc(f.name)}</h3>
+            <div class="sub">${f.yourShare < 0.005 ? '<span class="new">New to you</span>' : f.yourShare < 0.02 ? `<span class="new">Barely touched</span> · ${pct(f.yourShare)}` : `${pct(f.yourShare)} of your listening`}</div>
+          </div>
+          <div class="chips">${f.genres.map((g) => `<button class="chip ${g.yours ? 'yours' : ''}" data-genre="${esc(g.name)}">${esc(g.name)}</button>`).join('')}</div>
+        </div>`).join('')}
+      ${yourOtherGenres.length ? `
+        <div class="fam-row rv" style="--c:var(--ink)">
+          <div><h3><i></i>Your niche tags</h3><div class="sub">Pulled from your own listening</div></div>
+          <div class="chips">${yourOtherGenres.map((g) => `<button class="chip yours" data-genre="${esc(g)}">${esc(g)}</button>`).join('')}</div>
+        </div>` : ''}
+    </div>`;
+
+  $$('[data-genre]', el).forEach((b) => b.addEventListener('click', () => openGenre(b.dataset.genre)));
+  $('#genreSearch', el).addEventListener('submit', (e) => {
+    e.preventDefault();
+    const v = $('#genreInput', el).value.trim();
+    if (v) openGenre(v);
+  });
+  $('#surprise', el).addEventListener('click', () => {
+    const pool = families.flatMap((f) => f.genres.filter((g) => !g.yours).map((g) => g.name));
+    openGenre(pool[Math.floor(Math.random() * pool.length)]);
+  });
+  reveal(el);
+}
+
+// ---------- genre drawer ----------
+async function openGenre(name) {
+  const root = $('#drawerRoot');
+  const fresh = !root.innerHTML;
+  root.innerHTML = `<div class="scrim" style="${fresh ? '' : 'animation:none'}"></div>
+    <aside class="drawer" role="dialog" aria-modal="true" aria-label="${esc(name)}" style="${fresh ? '' : 'animation:none'}">${loading(`Finding ${name}`)}</aside>`;
+  const drawer = $('.drawer', root);
+  const close = () => {
+    document.removeEventListener('keydown', onKey);
+    drawer.classList.add('out');
+    $('.scrim', root).style.opacity = '0';
+    $('.scrim', root).style.transition = 'opacity .3s';
+    setTimeout(() => (root.innerHTML = ''), 300);
+  };
+  const onKey = (e) => e.key === 'Escape' && close();
+  document.addEventListener('keydown', onKey);
+  $('.scrim', root).addEventListener('click', close);
+
+  const data = await api(`/api/genre?name=${encodeURIComponent(name)}`).catch((e) => ({ error: e.message }));
+  if (!drawer.isConnected) return;
+  if (data.error) {
+    drawer.innerHTML = `<div class="d-body" style="padding-top:28px"><button class="btn sm close">Close</button><p class="error" style="margin-top:16px">${esc(data.error)}</p></div>`;
+    $('.close', drawer).onclick = close;
+    return;
+  }
+  const light = ['#d7ff3d', '#e9e4ff', '#7dffb0', '#ffd23d', '#e3a033', '#e58fa8', '#8fa3b8'].includes(String(data.color).toLowerCase());
+
+  drawer.innerHTML = `
+    <div class="d-head" style="--c:${data.color};${light ? 'color:var(--ink)' : ''}">
+      <span class="orb a"></span><span class="orb b"></span>
+      <button class="btn icon close" aria-label="Close" style="${light ? 'color:var(--ink)' : ''}">${icon.x}</button>
+      <div class="fam">${esc(data.family)}</div>
+      <h2>${esc(data.genre)}</h2>
+      <p>${data.yourShare > 0 ? `About ${pct(data.yourShare)} of your listening.` : "You haven't explored this one yet."}</p>
+    </div>
+    <div class="d-body">
+      <h4>Artists to know</h4>
+      ${data.artists.length ? `<div class="row">${data.artists.slice(0, 10).map((a) => `
+        <a class="artist" ${safeUrl(a.url) ? `href="${esc(a.url)}" target="_blank" rel="noopener"` : ''}>
+          <div class="pic">${art(a.image, a.name, false)}</div>
+          <div class="nm">${esc(a.name)}</div>
+          ${a.known ? '<span class="known">You listen</span>' : ''}
+        </a>`).join('')}</div>` : `<p class="t2">Spotify didn't return artists for that name. Try a nearby genre below.</p>`}
+
+      <h4>Where to start</h4>
+      ${data.tracks.length ? `<div class="tlist">${data.tracks.map((t, i) => `
+        <div class="rv">
+          <div class="trk">
+            <span class="n">${i + 1}</span>
+            <span class="art">${art(t.image, t.album || t.name, false)}</span>
+            <span style="min-width:0"><div class="t">${esc(t.name)}</div><div class="a">${esc(t.artists.join(', '))}${t.year ? ` · ${t.year}` : ''}</div></span>
+            <span class="acts">
+              ${!t.demo ? `<button class="btn icon plain" data-play="${esc(t.id)}" aria-label="Preview">${icon.play.replace('class="i"', 'class="i" style="fill:currentColor;stroke:none"')}</button>` : ''}
+              ${safeUrl(t.url) ? `<a class="btn icon plain" href="${esc(t.url)}" target="_blank" rel="noopener" aria-label="Open in Spotify">${icon.out}</a>` : ''}
+            </span>
+          </div>
+          <div class="player"></div>
+        </div>`).join('')}</div>` : '<p class="t2">No tracks found.</p>'}
+
+      ${data.related.length ? `<h4>Nearby genres</h4><div class="chips" style="margin-top:0">${data.related.map((g) => `<button class="chip" data-genre="${esc(g)}">${esc(g)}</button>`).join('')}</div>` : ''}
+    </div>`;
+
+  $('.close', drawer).addEventListener('click', close);
+  $$('[data-play]', drawer).forEach((b) => b.addEventListener('click', () => {
+    const player = b.closest('.rv').querySelector('.player');
+    const on = !player.innerHTML;
+    player.innerHTML = on ? embed(b.dataset.play) : '';
+  }));
+  $$('[data-genre]', drawer).forEach((b) => b.addEventListener('click', () => { drawer.scrollTo({ top: 0 }); openGenre(b.dataset.genre); }));
+  reveal(drawer);
+}
+
+// =========================================================
+// command bar (Ctrl/⌘ K)
+// =========================================================
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+$('#cmdKbd').textContent = isMac ? '⌘K' : 'Ctrl K';
+$('#cmdBtn').addEventListener('click', openCommand);
+document.addEventListener('keydown', (e) => {
+  const typing = /INPUT|TEXTAREA/.test(document.activeElement?.tagName);
+  if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') || (e.key === '/' && !typing)) {
+    e.preventDefault();
+    if (state.ready && !$('.cmd-scrim')) openCommand();
+  }
+});
+
+async function openCommand() {
+  if (!state.genres) state.genres = await api('/api/genres').catch(() => null);
+  const go = (v) => () => switchView(v);
+  const pages = [
+    { group: 'Go to', label: 'My listening', run: go('overview'), icon: '<svg class="i" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>' },
+    { group: 'Go to', label: 'For you', run: go('discover'), icon: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg>' },
+    { group: 'Go to', label: 'Explore genres', run: go('explore'), icon: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg>' },
+    { group: 'Actions', label: 'Get new picks', run: async () => { await switchView('discover'); loadRecs(); }, icon: icon.shuffle },
+    { group: 'Actions', label: 'Take me somewhere new', run: () => {
+      const pool = (state.genres?.families || []).flatMap((f) => f.genres.filter((g) => !g.yours).map((g) => g.name));
+      if (pool.length) openGenre(pool[Math.floor(Math.random() * pool.length)]);
+    }, icon: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg>' },
+    { group: 'Actions', label: 'Refresh Spotify data', run: refreshData, icon: icon.refresh },
+  ];
+  const genres = [
+    ...(state.genres?.yourOtherGenres || []).map((g) => ({ name: g, fam: 'Your genre', c: 'var(--ink)', yours: true })),
+    ...(state.genres?.families || []).flatMap((f) => f.genres.map((g) => ({ name: g.name, fam: f.name, c: f.color, yours: g.yours }))),
+  ].map((g) => ({ group: 'Genres', label: g.name, meta: g.yours ? 'In your listening' : g.fam, c: g.c, run: () => openGenre(g.name) }));
+
+  const root = document.createElement('div');
+  root.className = 'cmd-scrim';
+  root.innerHTML = `<div class="cmd" role="dialog" aria-modal="true" aria-label="Command bar">
+    <div class="cmd-in">${icon.search}<input placeholder="Search genres, pages and actions…" aria-label="Search" autocomplete="off" spellcheck="false"><kbd>Esc</kbd></div>
+    <div class="cmd-list" role="listbox"></div>
+    <div class="cmd-foot"><span><kbd>↑</kbd> <kbd>↓</kbd> to move</span><span><kbd>Enter</kbd> to open</span><span><kbd>Esc</kbd> to close</span></div>
+  </div>`;
+  document.body.appendChild(root);
+  const input = $('input', root), list = $('.cmd-list', root);
+  let items = [], sel = 0;
+
+  const close = () => { root.remove(); document.removeEventListener('keydown', onKey, true); };
+  const run = (it) => { close(); it?.run(); };
+
+  function render() {
+    const q = input.value.trim().toLowerCase();
+    const match = (it) => !q || it.label.toLowerCase().includes(q);
+    const gs = genres.filter(match).sort((a, b) => (q ? a.label.toLowerCase().indexOf(q) - b.label.toLowerCase().indexOf(q) : 0)).slice(0, q ? 12 : 6);
+    items = [...pages.filter(match), ...gs];
+    if (q && !genres.some((g) => g.label.toLowerCase() === q)) {
+      items.push({ group: 'Genres', label: `Explore "${input.value.trim()}"`, meta: 'Any genre name works', run: () => openGenre(q), icon: icon.search });
+    }
+    sel = Math.min(sel, Math.max(items.length - 1, 0));
+    let last = '';
+    list.innerHTML = items.length ? items.map((it, i) => {
+      const head = it.group !== last ? `<div class="cmd-group">${esc(it.group)}</div>` : '';
+      last = it.group;
+      return `${head}<button class="cmd-item" role="option" data-i="${i}" aria-selected="${i === sel}">
+        <span class="sw" style="${it.c ? `--c:${it.c}` : ''}">${it.icon || ''}</span><span class="lab">${esc(it.label)}</span>${it.meta ? `<span class="meta">${esc(it.meta)}</span>` : ''}</button>`;
+    }).join('') : '<div class="cmd-empty">No matches</div>';
+  }
+  function move(d) {
+    if (!items.length) return;
+    sel = (sel + d + items.length) % items.length;
+    $$('.cmd-item', list).forEach((b) => b.setAttribute('aria-selected', String(Number(b.dataset.i) === sel)));
+    $(`.cmd-item[data-i="${sel}"]`, list)?.scrollIntoView({ block: 'nearest' });
+  }
+  function onKey(e) {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
+    else if (e.key === 'Enter') { e.preventDefault(); run(items[sel]); }
+  }
+  input.addEventListener('input', () => { sel = 0; render(); });
+  list.addEventListener('click', (e) => { const b = e.target.closest('.cmd-item'); if (b) run(items[Number(b.dataset.i)]); });
+  list.addEventListener('pointermove', (e) => {
+    const b = e.target.closest('.cmd-item');
+    if (b && Number(b.dataset.i) !== sel) { sel = Number(b.dataset.i); move(0); }
+  });
+  root.addEventListener('click', (e) => { if (e.target === root) close(); });
+  document.addEventListener('keydown', onKey, true);
+  render();
+  input.focus();
+}
+
+boot().catch((e) => showBanner(e.message));
