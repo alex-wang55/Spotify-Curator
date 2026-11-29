@@ -196,7 +196,15 @@ app.use((err, _req, res, _next) => {
   res.status(err.status && err.status < 600 ? err.status : 500).json({ error: err.message || 'Something went wrong.' });
 });
 
-app.listen(Number(process.env.PORT), '127.0.0.1', () => {
+const server = app.listen(Number(process.env.PORT), '127.0.0.1', () => {
   console.log(`Deep Cuts running at ${process.env.APP_URL}`);
   if (!spotify.isConfigured()) console.log('Spotify keys not set: only demo mode is available. See README.md.');
+});
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`Port ${process.env.PORT} is already in use, probably by another copy of Deep Cuts.`);
+    console.error('Stop that one first, or set a different PORT (and matching APP_URL) in .env.');
+    process.exit(1);
+  }
+  throw err;
 });
