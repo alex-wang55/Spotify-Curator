@@ -49,6 +49,11 @@ db.exec(`
   );
 `);
 
+// Migration: remember which Spotify permissions each connection granted.
+if (!db.prepare('PRAGMA table_info(spotify_links)').all().some((c) => c.name === 'scopes')) {
+  db.exec('ALTER TABLE spotify_links ADD COLUMN scopes TEXT');
+}
+
 // Housekeeping: drop expired sessions and stale OAuth states on startup.
 db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
 db.prepare('DELETE FROM oauth_states WHERE created_at < ?').run(Date.now() - 10 * 60_000);

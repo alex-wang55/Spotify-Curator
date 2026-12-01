@@ -10,9 +10,11 @@ const pct = (x) => `${Math.round(x * 100)}%`;
 const safeUrl = (u) => (typeof u === 'string' && u.startsWith('https://') ? u : null);
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const KIND = {
-  comfort: { c: 'var(--comfort)', label: 'Genres you love' },
-  adjacent: { c: 'var(--adjacent)', label: 'Neighbouring genres' },
-  wildcard: { c: 'var(--wildcard)', label: 'Wildcards' },
+  similar: { c: 'var(--forest)', label: 'similar to your artists' },
+  comfort: { c: 'var(--ochre)', label: 'from genres you love' },
+  adjacent: { c: 'var(--adjacent)', label: 'from neighbouring genres' },
+  wildcard: { c: 'var(--wildcard)', label: 'wildcards' },
+  unheard: { c: 'var(--violet)', label: 'from your artists' },
 };
 
 const icon = {
@@ -22,6 +24,7 @@ const icon = {
   out: '<svg class="i" viewBox="0 0 24 24"><path d="M7 17 17 7M8 7h9v9"/></svg>',
   search: '<svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
   shuffle: '<svg class="i" viewBox="0 0 24 24"><path d="M3 7h3c5 0 7 10 12 10h3M3 17h3c2 0 3.3-1.6 4.5-3.5M13.5 10.5C14.7 8.6 16 7 18 7h3M18 4l3 3-3 3M18 14l3 3-3 3"/></svg>',
+  plus: '<svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
   refresh: '<svg class="i" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>',
 };
 
@@ -92,7 +95,7 @@ async function boot() {
   $('#cmdBtn').classList.remove('hidden');
   state.ready = true;
   const fromHash = location.hash.slice(1);
-  switchView(['overview', 'discover', 'explore'].includes(fromHash) ? fromHash : 'overview');
+  switchView(['overview', 'discover', 'explore', 'playlists'].includes(fromHash) ? fromHash : 'overview');
 }
 
 function renderAccount() {
@@ -202,7 +205,11 @@ function moveIndicator() {
 }
 addEventListener('resize', moveIndicator);
 document.fonts?.ready.then(moveIndicator);
-$$('[data-view]').forEach((b) => b.addEventListener('click', () => switchView(b.dataset.view)));
+$$('[data-view]').forEach((b) => b.addEventListener('click', () => {
+  // Clicking Playlists again from inside a playlist goes back to the list.
+  if (b.dataset.view === 'playlists' && state.view === 'playlists') { state.openPlaylist = null; delete $('#view-playlists').dataset.ready; }
+  switchView(b.dataset.view);
+}));
 
 async function switchView(view) {
   state.view = view;
@@ -221,6 +228,7 @@ async function switchView(view) {
   if (view === 'overview') renderOverview(el);
   if (view === 'discover' && !el.dataset.ready) renderDiscover(el);
   if (view === 'explore' && !el.dataset.ready) renderExplore(el);
+  if (view === 'playlists' && !el.dataset.ready) renderPlaylists(el);
 }
 
 // =========================================================
@@ -388,12 +396,21 @@ const dialWord = (a) => (a < 20 ? 'Familiar' : a < 45 ? 'Balanced' : a < 70 ? 'A
 
 function renderDiscover(el) {
   el.dataset.ready = '1';
+  state.forMode = state.forMode || 'new';
+  const canLibrary = state.me.spotify.playlists;
   el.innerHTML = `
     <div class="page-head rv">
-      <div><h1>For you</h1><p>New songs from artists you haven't listened to yet, picked from your taste profile.</p></div>
-      <button class="btn dark" id="reroll">${icon.shuffle} New picks</button>
+      <div><h1>For you</h1><p id="forSub"></p></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${canLibrary ? `<button class="btn" id="saveAll">${icon.plus} Save as playlist</button>` : ''}
+        <button class="btn dark" id="reroll">${icon.shuffle} New picks</button>
+      </div>
     </div>
-    <div class="panel rv">
+    ${state.me.spotify.demo ? '' : `<div class="seg mode-seg rv" role="tablist">
+      <button data-mode="new" aria-pressed="${state.forMode === 'new'}">New artists</button>
+      <button data-mode="unheard" aria-pressed="${state.forMode === 'unheard'}">From your artists</button>
+    </div>`}
+    <div class="panel rv" id="dialPanel">
       <div class="dial-h"><b>How adventurous?</b><span id="advWord"><strong>${dialWord(state.adventure)}</strong></span></div>
       <input type="range" id="adv" min="0" max="100" step="1" value="${state.adventure}" style="--v:${state.adventure}%" aria-label="Adventure level">
       <div class="ticks"><span>Stay close to home</span><span>Next door</span><span>Surprise me</span></div>
@@ -410,21 +427,51 @@ function renderDiscover(el) {
     clearTimeout(t);
     t = setTimeout(() => { state.adventure = v; loadRecs(); }, 450);
   });
+  $$('[data-mode]', el).forEach((b) => b.addEventListener('click', () => {
+    state.forMode = b.dataset.mode;
+    $$('[data-mode]', el).forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    loadRecs();
+  }));
   $('#reroll', el).addEventListener('click', loadRecs);
+  $('#saveAll', el)?.addEventListener('click', async () => {
+    const uris = (state.currentRecs || []).filter((x) => x.uri && !state.dismissed.has(x.id)).map((x) => x.uri);
+    if (!uris.length) return toast('Nothing to save yet');
+    const label = state.forMode === 'unheard' ? 'From my artists' : 'New artists';
+    const name = await askText('Save these picks as a playlist', `Deep Cuts: ${label}, ${new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`, 'Create playlist');
+    if (!name) return;
+    const { playlist } = await post('/api/playlists', { name, uris: uris.slice(0, 100) }).catch((e) => (handleError(e), {}));
+    if (playlist) { state.playlists = null; toast(`Saved ${uris.length} songs to "${playlist.name}"`); }
+  });
   reveal(el);
   loadRecs();
 }
 
 async function loadRecs() {
   const box = $('#recs');
-  box.innerHTML = `<div class="skel">${'<div></div>'.repeat(8)}</div>`;
-  const data = await api(`/api/recommendations?adventure=${state.adventure}`).catch(handleError);
+  const unheard = state.forMode === 'unheard';
+  $('#dialPanel').classList.toggle('hidden', unheard);
+  $('#forSub').textContent = unheard
+    ? "Songs by artists you already love that aren't in your liked songs, playlists or recent plays."
+    : 'Artists that fans of your favourites love, all new to you. Turn up the dial to wander further.';
+  box.innerHTML = unheard
+    ? `${loading('Checking your liked songs and playlists. The first time can take a few seconds')}`
+    : `<div class="skel">${'<div></div>'.repeat(8)}</div>`;
+  const data = await api(unheard ? '/api/unheard' : `/api/recommendations?adventure=${state.adventure}`).catch((e) => {
+    if (e.data?.needsScopes) return { needsScopes: true };
+    return handleError(e);
+  });
   if (!data) return (box.innerHTML = '');
-  $('#mix').innerHTML = Object.entries(KIND).map(([k, v]) =>
-    `<span><span class="dot" style="--c:${v.c}"></span><b>${data.mix[k]}</b> ${v.label.toLowerCase()}</span>`).join('');
+  if (data.needsScopes) return (box.innerHTML = reconnectPanel('To find songs you haven\'t heard, Deep Cuts needs to see your liked songs and playlists.'));
+  if (!unheard) {
+    $('#mix').innerHTML = Object.entries(KIND).filter(([k]) => data.mix[k]).map(([k, v]) =>
+      `<span><span class="dot" style="--c:${v.c}"></span><b>${data.mix[k]}</b> ${v.label}</span>`).join('');
+  }
   const tracks = data.tracks.filter((t) => !state.dismissed.has(t.id));
+  state.currentRecs = tracks;
   if (!tracks.length) {
-    box.innerHTML = `<div class="panel empty" style="margin-top:24px">Nothing new came back this time. Try new picks or move the slider.</div>`;
+    box.innerHTML = `<div class="panel empty" style="margin-top:24px">${unheard
+      ? "Looks like you've already saved everything we found from your top artists. Try again for different albums."
+      : 'Nothing new came back this time. Try new picks or move the slider.'}</div>`;
     return;
   }
   box.innerHTML = (data.note ? `<div class="banner" style="margin:24px 0 0;background:var(--surface);border-color:var(--line);color:var(--text-2)">${esc(data.note)}</div>` : '') +
@@ -433,18 +480,33 @@ async function loadRecs() {
   wireRecs(box);
 }
 
+function reconnectPanel(why) {
+  return `<div class="panel reconnect" style="margin-top:24px">
+    <div><h3>Allow playlist access</h3><p>${esc(why)} You'll be sent to Spotify to approve it, then right back here.</p></div>
+    <a class="btn dark" href="/auth/spotify">Reconnect Spotify</a>
+  </div>`;
+}
+
+function tagFor(t) {
+  if (t.genre) return `<button class="gtag" data-genre="${esc(t.genre)}"><span class="dot" style="--c:${KIND[t.kind].c}"></span>${esc(t.genre)}</button>`;
+  const label = t.kind === 'unheard' ? `New from ${t.artists[0]}` : 'Similar artist';
+  return `<span class="gtag static"><span class="dot" style="--c:${KIND[t.kind]?.c || 'var(--ink)'}"></span>${esc(label)}</span>`;
+}
+
 function recCard(t) {
   const url = safeUrl(t.url);
+  const canAdd = state.me.spotify.playlists && t.uri;
   return `<article class="rec">
     <div class="cover">
       ${art(t.image, t.album || t.name)}
       <button class="x" data-dismiss="${esc(t.id)}" aria-label="Not for me" title="Not for me">${icon.x}</button>
+      ${canAdd ? `<button class="add" data-add="${esc(t.uri)}" data-title="${esc(t.name)}" aria-label="Add ${esc(t.name)} to a playlist" title="Add to playlist">${icon.plus}</button>` : ''}
       ${!t.demo && t.id ? `<button class="play" data-play="${esc(t.id)}" aria-label="Preview ${esc(t.name)}">${icon.play}</button>` : ''}
     </div>
     <div class="meta">
       <div class="title" title="${esc(t.name)}">${esc(t.name)}</div>
       <div class="by">${esc(t.artists.join(', '))}${t.year ? ` · ${t.year}` : ''}</div>
-      <button class="gtag" data-genre="${esc(t.genre)}"><span class="dot" style="--c:${KIND[t.kind].c}"></span>${esc(t.genre)}</button>
+      ${tagFor(t)}
       <div class="why">${esc(t.reason)}</div>
       ${url ? `<a class="open" href="${esc(url)}" target="_blank" rel="noopener">Open in Spotify ${icon.out.replace('class="i"', 'class="i" style="width:13px;height:13px"')}</a>` : ''}
       <div class="player"></div>
@@ -471,6 +533,7 @@ function wireRecs(root) {
     setTimeout(() => card.remove(), 300);
     toast("Got it. We'll skip that one.");
   }));
+  wireAddButtons(root);
   $$('[data-genre]', root).forEach((b) => b.addEventListener('click', () => openGenre(b.dataset.genre)));
 }
 
@@ -577,6 +640,7 @@ async function openGenre(name) {
             <span class="art">${art(t.image, t.album || t.name, false)}</span>
             <span style="min-width:0"><div class="t">${esc(t.name)}</div><div class="a">${esc(t.artists.join(', '))}${t.year ? ` · ${t.year}` : ''}</div></span>
             <span class="acts">
+              ${state.me.spotify.playlists && t.uri ? `<button class="btn icon plain" data-add="${esc(t.uri)}" data-title="${esc(t.name)}" aria-label="Add to a playlist" title="Add to playlist">${icon.plus}</button>` : ''}
               ${!t.demo ? `<button class="btn icon plain" data-play="${esc(t.id)}" aria-label="Preview">${icon.play.replace('class="i"', 'class="i" style="fill:currentColor;stroke:none"')}</button>` : ''}
               ${safeUrl(t.url) ? `<a class="btn icon plain" href="${esc(t.url)}" target="_blank" rel="noopener" aria-label="Open in Spotify">${icon.out}</a>` : ''}
             </span>
@@ -588,6 +652,7 @@ async function openGenre(name) {
     </div>`;
 
   $('.close', drawer).addEventListener('click', close);
+  wireAddButtons(drawer);
   $$('[data-play]', drawer).forEach((b) => b.addEventListener('click', () => {
     const player = b.closest('.rv').querySelector('.player');
     const on = !player.innerHTML;
@@ -595,6 +660,240 @@ async function openGenre(name) {
   }));
   $$('[data-genre]', drawer).forEach((b) => b.addEventListener('click', () => { drawer.scrollTo({ top: 0 }); openGenre(b.dataset.genre); }));
   reveal(drawer);
+}
+
+// =========================================================
+// playlists
+// =========================================================
+async function getPlaylists(force = false) {
+  if (!state.playlists || force) {
+    const data = await api(`/api/playlists${force ? '?refresh=1' : ''}`);
+    state.playlists = data.playlists;
+    state.likedCount = data.likedCount;
+  }
+  return state.playlists;
+}
+
+async function renderPlaylists(el) {
+  el.dataset.ready = '1';
+  if (state.openPlaylist) return openPlaylist(state.openPlaylist);
+  if (state.me.spotify.demo) {
+    el.innerHTML = `<div class="page-head"><div><h1>Playlists</h1></div></div>
+      <div class="panel empty">Playlists work with a real Spotify account. Disconnect demo data from the account menu, then connect Spotify.</div>`;
+    return;
+  }
+  if (!state.me.spotify.playlists) {
+    el.innerHTML = `<div class="page-head rv"><div><h1>Playlists</h1><p>See, clean up and grow your playlists with picks that fit.</p></div></div>
+      ${reconnectPanel('Your Spotify connection was made before playlist features existed, so it needs one more permission.')}`;
+    return reveal(el);
+  }
+  el.innerHTML = loading('Loading your playlists');
+  const lists = await getPlaylists().catch(handleError);
+  if (!lists) return (el.innerHTML = '');
+  const mine = lists.filter((p) => p.mine), others = lists.filter((p) => !p.mine);
+  const card = (p) => p.mine ? `
+    <button class="pl rv" data-open="${esc(p.id)}">
+      <span class="pl-art">${art(p.image, p.name)}</span>
+      <span class="pl-name">${esc(p.name)}</span>
+      <span class="pl-meta">${p.count} songs</span>
+    </button>` : `
+    <a class="pl rv" ${safeUrl(p.url) ? `href="${esc(p.url)}" target="_blank" rel="noopener"` : ''} title="Opens in Spotify">
+      <span class="pl-art">${art(p.image, p.name)}</span>
+      <span class="pl-name">${esc(p.name)}</span>
+      <span class="pl-meta">by ${esc(p.owner)} · opens in Spotify ↗</span>
+    </a>`;
+  el.innerHTML = `
+    <div class="page-head rv">
+      <div><h1>Playlists</h1><p>${lists.length} playlists and ${state.likedCount} liked songs. Open one to clean it up or find songs that fit.</p></div>
+      <button class="btn dark" id="newPl">${icon.plus} New playlist</button>
+    </div>
+    ${mine.length ? `<h3 class="sub-h rv">Made by you</h3><div class="pl-grid">${mine.map(card).join('')}</div>` : ''}
+    ${others.length ? `<h3 class="sub-h rv" style="margin-top:34px">Following</h3><p class="t3 rv" style="margin:-2px 0 0;font-size:13.5px">Spotify only lets apps like this one read playlists you made, so these open in Spotify.</p><div class="pl-grid">${others.map(card).join('')}</div>` : ''}
+    ${!lists.length ? '<div class="panel empty">No playlists yet. Make one, or save picks from For you.</div>' : ''}`;
+  $$('[data-open]', el).forEach((b) => b.addEventListener('click', () => openPlaylist(b.dataset.open)));
+  $('#newPl', el).addEventListener('click', async () => {
+    const name = await askText('New playlist', '', 'Create playlist', 'Give it a name');
+    if (!name) return;
+    const res = await post('/api/playlists', { name }).catch(handleError);
+    if (res) { toast(`Created "${res.playlist.name}"`); state.playlists = null; openPlaylist(res.playlist.id); }
+  });
+  reveal(el);
+}
+
+async function openPlaylist(id) {
+  const el = $('#view-playlists');
+  state.openPlaylist = id;
+  scrollTo({ top: 0 });
+  el.innerHTML = loading('Opening playlist');
+  const data = await api(`/api/playlists/${encodeURIComponent(id)}`).catch(handleError);
+  if (!data) { state.openPlaylist = null; return renderPlaylists(el); }
+  const { playlist: p, tracks, duplicates, versions } = data;
+  const url = safeUrl(p.url);
+
+  el.innerHTML = `
+    <button class="btn plain sm back" id="plBack">← All playlists</button>
+    <div class="pl-head rv">
+      <div class="pl-cover">${art(p.image, p.name, false)}</div>
+      <div>
+        <div class="t3" style="font-size:13px;font-weight:600">${p.mine ? 'Your playlist' : `Playlist by ${esc(p.owner)}`}</div>
+        <h1 id="plName">${esc(p.name)}</h1>
+        ${p.description ? `<p class="t2" style="margin:6px 0 0">${esc(p.description.replace(/<[^>]*>/g, ''))}</p>` : ''}
+        <p class="t3" style="margin:8px 0 14px">${tracks.length} songs</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${p.mine ? `<button class="btn sm" id="plRename">Rename</button><button class="btn sm plain danger-text" id="plDelete">Delete</button>` : ''}
+          ${url ? `<a class="btn sm" href="${esc(url)}" target="_blank" rel="noopener">Open in Spotify ${icon.out.replace('class="i"', 'class="i" style="width:14px;height:14px"')}</a>` : ''}
+        </div>
+      </div>
+    </div>
+    ${p.mine && duplicates ? `<div class="dupes rv"><div><b>${duplicates} duplicate ${duplicates === 1 ? 'song' : 'songs'}</b><span>The exact same track was added more than once. Removing keeps the first copy where it is.${versions ? ` ${versions} other ${versions === 1 ? 'song is' : 'songs are'} a different version of something already here (marked below); those stay unless you remove them.` : ''}</span></div><button class="btn sm dark" id="plDedupe">Remove duplicates</button></div>` : ''}
+    <div class="split pl-body">
+      <div>
+        <h3 class="sub-h">Songs</h3>
+        <div class="tlist" id="plTracks">${tracks.map((t, i) => `
+          <div class="trk${t.duplicateOf !== undefined ? ' dupe' : ''}">
+            <span class="n">${i + 1}</span>
+            <span class="art">${art(t.image, t.album || t.name, false)}</span>
+            <span style="min-width:0"><div class="t">${esc(t.name)}${t.duplicateOf !== undefined ? ' <span class="dupe-tag">Duplicate</span>' : ''}${t.versionOf !== undefined ? ` <span class="ver-tag">Other version of #${t.versionOf + 1}</span>` : ''}</div><div class="a">${esc(t.artists.join(', '))}</div></span>
+            <span class="acts">${p.mine ? `<button class="btn icon plain" data-remove="${esc(t.uri)}" data-title="${esc(t.name)}" aria-label="Remove ${esc(t.name)}" title="Remove from playlist">${icon.x}</button>` : ''}</span>
+          </div>`).join('') || '<p class="t3">This playlist is empty. Add songs from the suggestions.</p>'}
+        </div>
+      </div>
+      <div>
+        <h3 class="sub-h">${p.mine ? 'Suggested additions' : 'If you like this playlist'}</h3>
+        <div id="plSuggest">${loading('Finding songs that fit')}</div>
+      </div>
+    </div>`;
+
+  $('#plBack', el).addEventListener('click', () => { state.openPlaylist = null; renderPlaylists(el); });
+  $('#plDelete', el)?.addEventListener('click', async () => {
+    if (!confirm(`Delete "${p.name}"? It's removed from your Spotify library. (Spotify lets you restore deleted playlists for a while at spotify.com/account.)`)) return;
+    if (await post(`/api/playlists/${id}/delete`).catch(handleError)) {
+      toast(`Deleted "${p.name}"`);
+      state.playlists = null;
+      state.openPlaylist = null;
+      renderPlaylists(el);
+    }
+  });
+  $('#plRename', el)?.addEventListener('click', async () => {
+    const name = await askText('Rename playlist', p.name, 'Save');
+    if (!name || name === p.name) return;
+    if (await post(`/api/playlists/${id}/details`, { name }).catch(handleError)) {
+      p.name = name; $('#plName', el).textContent = name; state.playlists = null; toast('Renamed');
+    }
+  });
+  $('#plDedupe', el)?.addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    const res = await post(`/api/playlists/${id}/dedupe`).catch(handleError);
+    if (res) { toast(`Removed ${res.removed} duplicate${res.removed === 1 ? '' : 's'}`); state.playlists = null; openPlaylist(id); }
+    else e.target.disabled = false;
+  });
+  $$('[data-remove]', el).forEach((b) => b.addEventListener('click', async () => {
+    const row = b.closest('.trk');
+    row.style.opacity = '.4';
+    const res = await post(`/api/playlists/${id}/remove`, { uris: [b.dataset.remove] }).catch(handleError);
+    if (res) {
+      // Spotify removes every copy of a song, so drop all matching rows.
+      $$(`[data-remove="${CSS.escape(b.dataset.remove)}"]`, el).forEach((x) => x.closest('.trk').remove());
+      state.playlists = null;
+      toast(`Removed "${b.dataset.title}"`);
+    } else row.style.opacity = '';
+  }));
+  reveal(el);
+
+  const sug = await api(`/api/playlists/${encodeURIComponent(id)}/suggestions`).catch(() => null);
+  const box = $('#plSuggest', el);
+  if (!box) return;
+  if (!sug?.tracks?.length) { box.innerHTML = '<p class="t3">No suggestions this time. Playlists with more artists give better results.</p>'; return; }
+  box.innerHTML = `<div class="tlist">${sug.tracks.map((t) => `
+    <div class="trk-wrap">
+      <div class="trk">
+        <span class="art">${art(t.image, t.album || t.name, false)}</span>
+        <span style="min-width:0"><div class="t">${esc(t.name)}</div><div class="a">${esc(t.artists.join(', '))} · <span class="t3">${esc(t.reason)}</span></div></span>
+        <span class="acts">
+          <button class="btn icon plain" data-play="${esc(t.id)}" aria-label="Preview">${icon.play.replace('class="i"', 'class="i" style="fill:currentColor;stroke:none"')}</button>
+          ${p.mine ? `<button class="btn sm" data-quickadd="${esc(t.uri)}" data-title="${esc(t.name)}">${icon.plus} Add</button>`
+            : `<button class="btn icon plain add-inline" data-add="${esc(t.uri)}" data-title="${esc(t.name)}" aria-label="Add to a playlist">${icon.plus}</button>`}
+        </span>
+      </div>
+      <div class="player"></div>
+    </div>`).join('')}</div>`;
+  $$('[data-play]', box).forEach((b) => b.addEventListener('click', () => {
+    const player = b.closest('.trk-wrap').querySelector('.player');
+    player.innerHTML = player.innerHTML ? '' : embed(b.dataset.play);
+  }));
+  $$('[data-quickadd]', box).forEach((b) => b.addEventListener('click', async () => {
+    b.disabled = true;
+    const res = await post(`/api/playlists/${id}/add`, { uris: [b.dataset.quickadd] }).catch(handleError);
+    if (res) { b.innerHTML = 'Added'; state.playlists = null; toast(`Added "${b.dataset.title}"`); }
+    else b.disabled = false;
+  }));
+  wireAddButtons(box);
+}
+
+// ---------- "+ add to playlist" menu, usable on any song ----------
+function wireAddButtons(root) {
+  $$('[data-add]', root).forEach((b) => b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openAddMenu(b, b.dataset.add, b.dataset.title);
+  }));
+}
+
+async function openAddMenu(anchor, uri, title) {
+  closeAddMenu();
+  const menu = document.createElement('div');
+  menu.className = 'add-menu';
+  menu.innerHTML = `<div class="add-h">Add to playlist</div><div class="add-list">${loading('')}</div>`;
+  document.body.appendChild(menu);
+  const r = anchor.getBoundingClientRect();
+  menu.style.top = `${Math.min(r.bottom + 6, innerHeight - 340) + scrollY}px`;
+  menu.style.left = `${Math.max(12, Math.min(r.right - 260, innerWidth - 272)) + scrollX}px`;
+  setTimeout(() => document.addEventListener('click', onOutside), 0);
+  function onOutside(e) { if (!menu.contains(e.target)) closeAddMenu(); }
+  menu.close = () => { document.removeEventListener('click', onOutside); menu.remove(); };
+
+  const lists = await getPlaylists().catch((e) => { if (e.data?.needsScopes) return null; handleError(e); return null; });
+  if (!menu.isConnected) return;
+  if (!lists) { menu.close(); return; }
+  const mine = lists.filter((p) => p.mine);
+  $('.add-list', menu).innerHTML = `
+    <button class="add-item new" data-new>${icon.plus}<span>New playlist…</span></button>
+    ${mine.map((p) => `<button class="add-item" data-to="${esc(p.id)}"><span class="mini">${art(p.image, p.name, false)}</span><span>${esc(p.name)}</span></button>`).join('')}`;
+  $$('[data-to]', menu).forEach((b) => b.addEventListener('click', async () => {
+    const p = mine.find((x) => x.id === b.dataset.to);
+    menu.close();
+    const res = await post(`/api/playlists/${p.id}/add`, { uris: [uri] }).catch(handleError);
+    if (res) { toast(res.added ? `Added "${title}" to ${p.name}` : `"${title}" is already in ${p.name}`); state.playlists = null; }
+  }));
+  $('[data-new]', menu).addEventListener('click', async () => {
+    menu.close();
+    const name = await askText('New playlist', '', 'Create and add', `Starting with "${title}"`);
+    if (!name) return;
+    const res = await post('/api/playlists', { name, uris: [uri] }).catch(handleError);
+    if (res) { toast(`Created "${res.playlist.name}" with "${title}"`); state.playlists = null; }
+  });
+}
+function closeAddMenu() { $('.add-menu')?.close?.(); }
+
+// ---------- small text prompt ----------
+function askText(title, initial = '', action = 'Save', hint = '') {
+  return new Promise((resolve) => {
+    const root = document.createElement('div');
+    root.className = 'cmd-scrim';
+    root.innerHTML = `<form class="cmd ask" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <h3>${esc(title)}</h3>${hint ? `<p class="t3">${esc(hint)}</p>` : ''}
+      <input maxlength="100" value="${esc(initial)}" aria-label="${esc(title)}" required>
+      <div class="ask-actions"><button type="button" class="btn plain" data-cancel>Cancel</button><button class="btn dark">${esc(action)}</button></div>
+    </form>`;
+    document.body.appendChild(root);
+    const input = $('input', root);
+    const done = (v) => { root.remove(); resolve(v); };
+    $('form', root).addEventListener('submit', (e) => { e.preventDefault(); const v = input.value.trim(); if (v) done(v); });
+    $('[data-cancel]', root).addEventListener('click', () => done(null));
+    root.addEventListener('click', (e) => { if (e.target === root) done(null); });
+    root.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); done(null); } });
+    input.focus();
+    input.select();
+  });
 }
 
 // =========================================================
@@ -617,6 +916,7 @@ async function openCommand() {
   const pages = [
     { group: 'Go to', label: 'My listening', run: go('overview'), icon: '<svg class="i" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>' },
     { group: 'Go to', label: 'For you', run: go('discover'), icon: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg>' },
+    { group: 'Go to', label: 'Playlists', run: () => { state.openPlaylist = null; delete $('#view-playlists').dataset.ready; switchView('playlists'); }, icon: icon.plus },
     { group: 'Go to', label: 'Explore genres', run: go('explore'), icon: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg>' },
     { group: 'Actions', label: 'Get new picks', run: async () => { await switchView('discover'); loadRecs(); }, icon: icon.shuffle },
     { group: 'Actions', label: 'Take me somewhere new', run: () => {

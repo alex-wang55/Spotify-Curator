@@ -90,6 +90,7 @@ const parseGenre = (q) => (q.match(/genre:"([^"]+)"/)?.[1] || q).toLowerCase();
 
 export function createDemoClient() {
   return {
+    isDemo: true,
     me: async () => ({ id: 'demo', display_name: 'Demo listener' }),
     topArtists: async (range) => ({ items: topArtistsFor(range).map(strip) }),
     topTracks: async (range) => {

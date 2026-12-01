@@ -12,6 +12,7 @@ const spotify = await import('./spotify.js');
 const { createDemoClient } = await import('./demo.js');
 const engine = await import('./engine.js');
 const genreLookup = await import('./genres.js');
+const library = await import('./library.js');
 
 const app = express();
 app.set('trust proxy', 'loopback');
@@ -77,11 +78,17 @@ app.delete('/api/account', requireUser, (req, res) => {
 
 app.get('/api/me', (req, res) => {
   if (!req.user) return res.json({ user: null, spotifyConfigured: spotify.isConfigured() });
-  const link = db.prepare('SELECT is_demo, display_name FROM spotify_links WHERE user_id = ?').get(req.user.id);
+  const link = db.prepare('SELECT is_demo, display_name, scopes FROM spotify_links WHERE user_id = ?').get(req.user.id);
+  const granted = new Set(String(link?.scopes || '').split(' '));
   res.json({
     user: { name: req.user.name, email: req.user.email },
     spotifyConfigured: spotify.isConfigured(),
-    spotify: link ? { connected: true, demo: Boolean(link.is_demo), displayName: link.display_name } : { connected: false },
+    spotify: link ? {
+      connected: true,
+      demo: Boolean(link.is_demo),
+      displayName: link.display_name,
+      playlists: !link.is_demo && spotify.PLAYLIST_SCOPES.every((s) => granted.has(s)),
+    } : { connected: false },
   });
 });
 
@@ -110,10 +117,12 @@ app.get('/callback', wrap(async (req, res) => {
     const tokens = await spotify.exchangeCode(String(req.query.code || ''));
     const me = await spotify.createClient(tokens.access_token).me();
     db.prepare(`INSERT OR REPLACE INTO spotify_links
-      (user_id, is_demo, spotify_id, display_name, access_token, refresh_token, expires_at)
-      VALUES (?, 0, ?, ?, ?, ?, ?)`)
-      .run(req.user.id, me.id, me.display_name || me.id, tokens.access_token, tokens.refresh_token, Date.now() + tokens.expires_in * 1000);
+      (user_id, is_demo, spotify_id, display_name, access_token, refresh_token, expires_at, scopes)
+      VALUES (?, 0, ?, ?, ?, ?, ?, ?)`)
+      .run(req.user.id, me.id, me.display_name || me.id, tokens.access_token, tokens.refresh_token,
+        Date.now() + tokens.expires_in * 1000, tokens.scope || spotify.SCOPES.join(' '));
     db.prepare('DELETE FROM profile_cache WHERE user_id = ?').run(req.user.id);
+    library.forgetLibrary(req.user.id);
     res.redirect('/app');
   } catch (err) {
     fail(err.message);
@@ -140,10 +149,13 @@ async function clientFor(userId) {
   if (link.expires_at - Date.now() < 60_000) {
     const t = await spotify.refreshAccessToken(link.refresh_token);
     link.access_token = t.access_token;
-    db.prepare('UPDATE spotify_links SET access_token = ?, refresh_token = ?, expires_at = ? WHERE user_id = ?')
-      .run(t.access_token, t.refresh_token || link.refresh_token, Date.now() + t.expires_in * 1000, userId);
+    db.prepare('UPDATE spotify_links SET access_token = ?, refresh_token = ?, expires_at = ?, scopes = COALESCE(?, scopes) WHERE user_id = ?')
+      .run(t.access_token, t.refresh_token || link.refresh_token, Date.now() + t.expires_in * 1000, t.scope || null, userId);
   }
-  return spotify.createClient(link.access_token);
+  const client = spotify.createClient(link.access_token);
+  client.spotifyId = link.spotify_id;
+  client.scopes = new Set(String(link.scopes || '').split(' '));
+  return client;
 }
 
 const PROFILE_TTL = 15 * 60_000;
@@ -216,10 +228,164 @@ app.get('/api/genre', requireUser, requireSpotify, wrap(async (req, res) => {
   res.json(await engine.exploreGenre(req.spotify, profile, name));
 }));
 
+// ---------- Playlists & library ----------
+// These need a real account connected with the playlist permissions.
+const requirePlaylistAccess = (req, res, next) => {
+  if (req.spotify.isDemo) return res.status(409).json({ error: 'Playlists need a real Spotify account.', demo: true });
+  if (!spotify.PLAYLIST_SCOPES.every((s) => req.spotify.scopes.has(s))) {
+    return res.status(409).json({ error: 'Reconnect Spotify to let Deep Cuts see and edit your playlists.', needsScopes: true });
+  }
+  next();
+};
+const playlistApi = [requireUser, requireSpotify, requirePlaylistAccess];
+
+const PLAYLIST_ID = /^[A-Za-z0-9]{10,40}$/;
+const TRACK_URI = /^spotify:track:[A-Za-z0-9]{22}$/;
+const validUris = (list) => Array.isArray(list) && list.length > 0 && list.length <= 100 && list.every((u) => typeof u === 'string' && TRACK_URI.test(u));
+function playlistId(req, res) {
+  if (PLAYLIST_ID.test(req.params.id)) return req.params.id;
+  res.status(400).json({ error: 'That playlist ID looks wrong.' });
+  return null;
+}
+async function libraryOf(req, force = false) {
+  const profile = await profileFor(req.user.id, req.spotify);
+  return { profile, lib: await library.libraryFor(req.user.id, req.spotify, profile, { force }) };
+}
+const myId = async (client) => client.spotifyId || (await client.me()).id;
+const itemTrack = (it) => {
+  const t = it?.track || it?.item;
+  return t?.id && t.type !== 'episode' ? t : null;
+};
+
+app.get('/api/playlists', ...playlistApi, wrap(async (req, res) => {
+  const { lib } = await libraryOf(req, req.query.refresh === '1');
+  res.json({ playlists: lib.playlists, likedCount: lib.likedCount });
+}));
+
+app.get('/api/playlists/:id', ...playlistApi, wrap(async (req, res) => {
+  const id = playlistId(req, res); if (!id) return;
+  const [meta, items, me] = await Promise.all([req.spotify.playlist(id), req.spotify.playlistItems(id, 5000), myId(req.spotify)]);
+  const tracks = [];
+  const byId = new Map(), byKey = new Map();
+  for (const it of items) {
+    const t = itemTrack(it);
+    if (!t) continue;
+    const s = { ...engine.slimTrack(t), addedAt: it.added_at || null };
+    const key = library.trackKey(t.name, t.artists?.[0]?.name || '');
+    // Exact copy of the same track: a true duplicate. Same song but a different release
+    // (remaster, live, single vs album): only labelled, since you may want both.
+    if (byId.has(t.id)) s.duplicateOf = byId.get(t.id);
+    else {
+      if (byKey.has(key)) s.versionOf = byKey.get(key);
+      else byKey.set(key, tracks.length);
+      byId.set(t.id, tracks.length);
+    }
+    tracks.push(s);
+  }
+  res.json({
+    playlist: { ...library.summarizePlaylist(meta, me), count: tracks.length },
+    tracks,
+    duplicates: tracks.filter((t) => t.duplicateOf !== undefined).length,
+    versions: tracks.filter((t) => t.versionOf !== undefined).length,
+  });
+}));
+
+app.get('/api/playlists/:id/suggestions', ...playlistApi, wrap(async (req, res) => {
+  const id = playlistId(req, res); if (!id) return;
+  const [{ lib }, items] = await Promise.all([libraryOf(req), req.spotify.playlistItems(id, 5000)]);
+  res.json({ tracks: await library.suggestForPlaylist(req.spotify, items, lib) });
+}));
+
+app.post('/api/playlists/:id/add', ...playlistApi, wrap(async (req, res) => {
+  const id = playlistId(req, res); if (!id) return;
+  if (!validUris(req.body.uris)) return res.status(400).json({ error: 'Pick 1 to 100 songs to add.' });
+  const existing = new Set((await req.spotify.playlistItems(id, 5000)).map((it) => itemTrack(it)?.uri).filter(Boolean));
+  const uris = [...new Set(req.body.uris)].filter((u) => !existing.has(u));
+  if (uris.length) await req.spotify.addToPlaylist(id, uris);
+  library.forgetLibrary(req.user.id);
+  res.json({ added: uris.length, skipped: req.body.uris.length - uris.length });
+}));
+
+app.post('/api/playlists/:id/remove', ...playlistApi, wrap(async (req, res) => {
+  const id = playlistId(req, res); if (!id) return;
+  if (!validUris(req.body.uris)) return res.status(400).json({ error: 'Pick 1 to 100 songs to remove.' });
+  await req.spotify.removeFromPlaylist(id, [...new Set(req.body.uris)]);
+  library.forgetLibrary(req.user.id);
+  res.json({ removed: req.body.uris.length });
+}));
+
+// Remove exact duplicate songs (the same track added twice), keeping the first copy in place.
+// Other versions of a song are left alone; the playlist view labels them so you can decide.
+app.post('/api/playlists/:id/dedupe', ...playlistApi, wrap(async (req, res) => {
+  const id = playlistId(req, res); if (!id) return;
+  const uriCount = new Map();
+  for (const t of (await req.spotify.playlistItems(id, 5000)).map(itemTrack)) {
+    if (t) uriCount.set(t.uri, (uriCount.get(t.uri) || 0) + 1);
+  }
+  let removed = 0;
+  // Spotify removes every copy of a URI at once, so remove them all and put one back where the
+  // first copy was. Re-read the playlist each time so the position is always current.
+  const exact = [...uriCount].filter(([, n]) => n > 1).map(([u]) => u).slice(0, 25);
+  for (const uri of exact) {
+    const now = (await req.spotify.playlistItems(id, 5000)).map((it) => itemTrack(it)?.uri);
+    const first = now.indexOf(uri);
+    const copies = now.filter((u) => u === uri).length;
+    if (first < 0 || copies < 2) continue;
+    await req.spotify.removeFromPlaylist(id, [uri]);
+    await req.spotify.addToPlaylist(id, [uri], first);
+    removed += copies - 1;
+  }
+  library.forgetLibrary(req.user.id);
+  res.json({ removed });
+}));
+
+// "Delete" = remove from your library, which is what Spotify's own Delete does.
+app.post('/api/playlists/:id/delete', ...playlistApi, wrap(async (req, res) => {
+  const id = playlistId(req, res); if (!id) return;
+  await req.spotify.unfollowPlaylist(id);
+  library.forgetLibrary(req.user.id);
+  res.json({ ok: true });
+}));
+
+app.post('/api/playlists/:id/details', ...playlistApi, wrap(async (req, res) => {
+  const id = playlistId(req, res); if (!id) return;
+  const details = {};
+  if (req.body.name !== undefined) {
+    const name = String(req.body.name).trim();
+    if (!name || name.length > 100) return res.status(400).json({ error: 'Playlist names need 1 to 100 characters.' });
+    details.name = name;
+  }
+  if (req.body.description !== undefined) details.description = String(req.body.description).trim().slice(0, 300);
+  if (!Object.keys(details).length) return res.status(400).json({ error: 'Nothing to change.' });
+  await req.spotify.updatePlaylist(id, details);
+  library.forgetLibrary(req.user.id);
+  res.json({ ok: true });
+}));
+
+app.post('/api/playlists', ...playlistApi, wrap(async (req, res) => {
+  const name = String(req.body.name || '').trim();
+  if (!name || name.length > 100) return res.status(400).json({ error: 'Give the playlist a name (up to 100 characters).' });
+  const uris = req.body.uris === undefined ? [] : req.body.uris;
+  if (uris.length && !validUris(uris)) return res.status(400).json({ error: 'Pick up to 100 songs.' });
+  const created = await req.spotify.createPlaylist(await myId(req.spotify), {
+    name, description: String(req.body.description || 'Made with Deep Cuts').slice(0, 300), public: false,
+  });
+  if (uris.length) await req.spotify.addToPlaylist(created.id, [...new Set(uris)]);
+  library.forgetLibrary(req.user.id);
+  res.json({ playlist: { ...library.summarizePlaylist(created, created.owner?.id), count: uris.length, mine: true } });
+}));
+
+// Songs by artists you already listen to that aren't in your library yet.
+app.get('/api/unheard', ...playlistApi, wrap(async (req, res) => {
+  const { profile, lib } = await libraryOf(req);
+  res.json({ tracks: await library.unheardFromArtists(req.spotify, profile, lib) });
+}));
+
 // ---------- Pages ----------
 const pub = path.resolve('public');
-app.get('/', (req, res) => (req.user ? res.redirect('/app') : res.sendFile(path.join(pub, 'index.html'))));
-app.get('/app', (req, res) => (req.user ? res.sendFile(path.join(pub, 'app.html')) : res.redirect('/')));
+const page = (file) => (req, res) => res.set('Cache-Control', 'no-cache').sendFile(path.join(pub, file));
+app.get('/', (req, res, next) => (req.user ? res.redirect('/app') : page('index.html')(req, res, next)));
+app.get('/app', (req, res, next) => (req.user ? page('app.html')(req, res, next) : res.redirect('/')));
 app.use(express.static(pub, { index: false, setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache') }));
 
 app.use((err, _req, res, _next) => {
