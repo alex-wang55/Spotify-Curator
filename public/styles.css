@@ -175,7 +175,7 @@ svg.i { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
 .nav button[aria-selected="true"] { color: var(--text); }
 .nav button[aria-selected="true"] .i { color: var(--cobalt); }
 .side-label { font-size: 12px; font-weight: 600; color: var(--text-3); padding: 0 12px; margin-bottom: -16px; }
-.side-foot { margin-top: auto; position: relative; }
+.side-foot { margin-top: auto; position: relative; z-index: 20; } /* above the nav items, so the menu covers them */
 .me-chip {
   display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px; border-radius: 12px; border: 1px solid transparent;
   background: none; cursor: pointer; text-align: left; transition: background .2s, border-color .2s;
@@ -186,7 +186,7 @@ svg.i { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
 .me-chip .sp { font-size: 12px; color: var(--text-3); display: flex; align-items: center; gap: 5px; }
 .me-chip .sp i { width: 6px; height: 6px; border-radius: 50%; background: var(--forest); }
 .menu {
-  position: absolute; bottom: calc(100% + 8px); left: 0; right: 0; background: var(--surface); border: 1px solid var(--line);
+  position: absolute; z-index: 30; bottom: calc(100% + 8px); left: 0; width: max(100%, 250px); background: var(--surface); border: 1px solid var(--line);
   border-radius: 14px; padding: 6px; box-shadow: var(--shadow-lg); animation: pop .22s var(--ease); transform-origin: bottom center;
 }
 @keyframes pop { from { opacity: 0; transform: translateY(6px) scale(.98); } }
@@ -735,3 +735,4 @@ kbd {
 .btn.danger-text { color: var(--tomato); }
 .btn.danger-text:hover { background: #fbe5e0; color: var(--tomato); }
 .soft-note { margin: 10px 0 0; font-size: 13.5px; color: #8a5a08; background: #fdf3e2; border: 1px solid #f1dcb5; padding: 8px 12px; border-radius: 10px; }
+.menu button { white-space: nowrap; }
