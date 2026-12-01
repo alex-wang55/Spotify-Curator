@@ -8,7 +8,8 @@ import { db } from './db.js';
 const cleanTitle = (name) => String(name).replace(/\s*[([（【][^)\]）】]*[)\]）】]/g, '').replace(/\s+-\s+.*$/, '');
 export const trackKey = (name, artist) => `${norm(cleanTitle(name))}|${norm(artist)}`;
 
-// Saved copies of your liked songs and playlist contents, so only changes are fetched next time.
+// Saved copies of your liked songs, playlist list and playlist contents, so only changes are
+// fetched next time, and the app still works when Spotify rate-limits an endpoint.
 db.exec(`
   CREATE TABLE IF NOT EXISTS liked_tracks (
     user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -21,7 +22,16 @@ db.exec(`
     snapshot_id TEXT NOT NULL,
     tracks      TEXT NOT NULL      -- JSON [[trackId, key], ...]
   );
+  CREATE TABLE IF NOT EXISTS user_playlists (
+    user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    json       TEXT NOT NULL,      -- last playlist list Spotify returned
+    fetched_at INTEGER NOT NULL
+  );
 `);
+// Migration: liked songs also remember the main artist's name (used to seed recommendations).
+if (!db.prepare('PRAGMA table_info(liked_tracks)').all().some((c) => c.name === 'artist')) {
+  db.exec('ALTER TABLE liked_tracks ADD COLUMN artist TEXT');
+}
 
 const LIB_TTL = 20 * 60_000;
 const libraries = new Map(); // userId -> { at, promise }
@@ -36,10 +46,12 @@ export function libraryFor(userId, client, profile, { force = false } = {}) {
 }
 export const forgetLibrary = (userId) => libraries.delete(userId);
 
-const likedRows = db.prepare('SELECT track_id, key FROM liked_tracks WHERE user_id = ?');
-const insertLiked = db.prepare('INSERT OR IGNORE INTO liked_tracks (user_id, track_id, key) VALUES (?, ?, ?)');
+const likedRows = db.prepare('SELECT track_id, key, artist FROM liked_tracks WHERE user_id = ?');
+const insertLiked = db.prepare('INSERT OR REPLACE INTO liked_tracks (user_id, track_id, key, artist) VALUES (?, ?, ?, ?)');
 const getSnap = db.prepare('SELECT snapshot_id, tracks FROM playlist_snapshots WHERE playlist_id = ?');
 const putSnap = db.prepare('INSERT OR REPLACE INTO playlist_snapshots (playlist_id, snapshot_id, tracks) VALUES (?, ?, ?)');
+const getLists = db.prepare('SELECT json, fetched_at FROM user_playlists WHERE user_id = ?');
+const putLists = db.prepare('INSERT OR REPLACE INTO user_playlists (user_id, json, fetched_at) VALUES (?, ?, ?)');
 
 function inTransaction(fn) {
   db.exec('BEGIN');
@@ -48,11 +60,19 @@ function inTransaction(fn) {
 
 /**
  * Bring the saved copy of liked songs up to date. New likes appear first in Spotify's list, so
- * normally one request is enough. If the count doesn't add up (songs were unliked), re-read everything.
+ * normally one request is enough. If the count doesn't add up (songs were unliked), or rows are
+ * missing artist names from an older version, re-read everything.
  */
 async function syncLiked(userId, client) {
-  const known = new Map(likedRows.all(userId).map((r) => [r.track_id, r.key]));
-  const rowOf = (it) => (it?.track?.id ? [it.track.id, trackKey(it.track.name, it.track.artists?.[0]?.name || '')] : null);
+  const saved = likedRows.all(userId);
+  const known = new Map(saved.map((r) => [r.track_id, { key: r.key, artist: r.artist }]));
+  const needsNames = saved.some((r) => !r.artist);
+  const rowOf = (it) => {
+    const t = it?.track;
+    if (!t?.id) return null;
+    const artist = t.artists?.[0]?.name || '';
+    return [t.id, { key: trackKey(t.name, artist), artist }];
+  };
 
   let offset = 0, total = 0;
   const fresh = [];
@@ -65,20 +85,41 @@ async function syncLiked(userId, client) {
     offset += rows.length;
     if (!rows.length || unseen.length < rows.length || offset >= total) break; // reached songs we already have
   }
-  if (fresh.length) inTransaction(() => fresh.forEach(([id, key]) => { insertLiked.run(userId, id, key); known.set(id, key); }));
-  if (known.size === total) return { known, total };
+  if (fresh.length) inTransaction(() => fresh.forEach(([id, v]) => { insertLiked.run(userId, id, v.key, v.artist); known.set(id, v); }));
+  if (known.size === total && !needsNames) return { known, total };
 
-  // Counts don't match: re-read the whole list, several pages at a time.
+  // Re-read the whole list, gently (Spotify limits how fast new apps can call it).
   const offsets = [];
   for (let o = 0; o < total; o += 50) offsets.push(o);
-  const pages = await mapLimit(offsets, 5, (o) => client.savedTracksPage(50, o));
+  const pages = await mapLimit(offsets, 2, (o) => client.savedTracksPage(50, o));
   const all = new Map();
   for (const p of pages) for (const it of p?.items || []) { const r = rowOf(it); if (r) all.set(r[0], r[1]); }
   inTransaction(() => {
     db.prepare('DELETE FROM liked_tracks WHERE user_id = ?').run(userId);
-    for (const [id, key] of all) insertLiked.run(userId, id, key);
+    for (const [id, v] of all) insertLiked.run(userId, id, v.key, v.artist);
   });
   return { known: all, total };
+}
+
+/** Your playlist list, falling back to the last saved copy if Spotify refuses right now. */
+async function playlistList(userId, client) {
+  try {
+    const lists = await client.myPlaylists(300);
+    const keep = lists.filter(Boolean).map((p) => ({
+      id: p.id, name: p.name, description: p.description, images: p.images, items: p.items, tracks: p.tracks,
+      owner: p.owner, collaborative: p.collaborative, external_urls: p.external_urls, snapshot_id: p.snapshot_id,
+    }));
+    putLists.run(userId, JSON.stringify(keep), Date.now());
+    return { lists: keep, notice: null };
+  } catch (err) {
+    const saved = getLists.get(userId);
+    if (!saved) throw err;
+    const ago = Math.round((Date.now() - saved.fetched_at) / 60_000);
+    return {
+      lists: JSON.parse(saved.json),
+      notice: `${err.message} Showing your playlists as of ${ago < 60 ? `${ago} min` : `${Math.round(ago / 60)} h`} ago.`,
+    };
+  }
 }
 
 /** Songs in a playlist as [id, key] pairs, re-read only when the playlist's version has changed. */
@@ -94,20 +135,41 @@ async function playlistRows(client, p) {
 
 async function buildLibrary(userId, client, profile) {
   const myId = client.spotifyId || (await client.me()).id;
-  const [liked, playlists] = await Promise.all([syncLiked(userId, client), client.myPlaylists(300)]);
+  const [liked, playlists] = await Promise.all([
+    syncLiked(userId, client),
+    playlistList(userId, client).catch((err) => ({ lists: [], notice: err.message })),
+  ]);
   const ids = new Set(profile.knownTrackIds);
   const keys = new Set();
-  for (const [id, key] of liked.known) { ids.add(id); keys.add(key); }
+  const artistCounts = new Map(); // normalized artist -> { name, count } from liked songs
+  for (const [id, v] of liked.known) {
+    ids.add(id);
+    keys.add(v.key);
+    if (v.artist) {
+      const k = norm(v.artist);
+      const e = artistCounts.get(k) || { name: v.artist, count: 0 };
+      e.count++;
+      artistCounts.set(k, e);
+    }
+  }
   for (const r of Object.values(profile.ranges)) for (const t of r.tracks) keys.add(trackKey(t.name, t.artists[0] || ''));
   profile.recent.forEach((r) => keys.add(trackKey(r.name, r.artist)));
 
   // Spotify only lets new apps read playlists you own or collaborate on, so only those are indexed.
-  const lists = playlists.filter(Boolean).map((p) => ({ raw: p, sum: summarizePlaylist(p, myId) }));
-  await mapLimit(lists.filter((l) => l.sum.mine), 4, async ({ raw }) => {
+  const lists = playlists.lists.map((p) => ({ raw: p, sum: summarizePlaylist(p, myId) }));
+  await mapLimit(lists.filter((l) => l.sum.mine), 3, async ({ raw }) => {
     for (const [id, key] of await playlistRows(client, raw)) { ids.add(id); keys.add(key); }
   });
 
-  return { userId: myId, ids, keys, likedCount: liked.total, playlists: lists.map((l) => l.sum) };
+  // Every artist you've saved anything by (the part of each song key after "|").
+  const artistNorms = new Set([...keys].map((k) => k.slice(k.indexOf('|') + 1)).filter(Boolean));
+
+  return {
+    userId: myId, ids, keys, artistCounts, artistNorms,
+    likedCount: liked.total,
+    playlists: lists.map((l) => l.sum),
+    notice: playlists.notice,
+  };
 }
 
 export function summarizePlaylist(p, myId) {
@@ -206,3 +268,28 @@ export async function suggestForPlaylist(client, items, lib, { count = 12 } = {}
   });
   return out;
 }
+
+// ---------- "Not for me" feedback ----------
+db.exec(`
+  CREATE TABLE IF NOT EXISTS feedback (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind    TEXT NOT NULL,            -- 'artist' (hide this artist) or 'track' (hide this song)
+    value   TEXT NOT NULL,            -- normalized artist name, or track id
+    label   TEXT,
+    at      INTEGER NOT NULL,
+    PRIMARY KEY (user_id, kind, value)
+  );
+`);
+const putFeedback = db.prepare('INSERT OR REPLACE INTO feedback (user_id, kind, value, label, at) VALUES (?, ?, ?, ?, ?)');
+const getFeedback = db.prepare('SELECT kind, value FROM feedback WHERE user_id = ?');
+
+export function hideForUser(userId, kind, value, label) {
+  const v = kind === 'artist' ? norm(value) : String(value);
+  if (v) putFeedback.run(userId, kind, v, String(label || value).slice(0, 200), Date.now());
+}
+export function hiddenFor(userId) {
+  const out = { artists: new Set(), tracks: new Set() };
+  for (const r of getFeedback.all(userId)) (r.kind === 'artist' ? out.artists : out.tracks).add(r.value);
+  return out;
+}
+export const clearHidden = (userId) => db.prepare('DELETE FROM feedback WHERE user_id = ?').run(userId).changes;

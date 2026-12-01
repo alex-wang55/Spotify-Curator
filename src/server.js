@@ -213,8 +213,26 @@ app.get('/api/profile', requireUser, requireSpotify, wrap(async (req, res) => {
 app.get('/api/recommendations', requireUser, requireSpotify, wrap(async (req, res) => {
   const profile = await profileFor(req.user.id, req.spotify);
   const adventure = Math.max(0, Math.min(100, Number(req.query.adventure ?? 40)));
-  res.json(await engine.recommend(req.spotify, profile, { adventure }));
+  // Your saved music makes picks noticeably better, but picks still work without it.
+  let lib = null;
+  if (!req.spotify.isDemo && req.spotify.scopes?.has('user-library-read')) {
+    lib = await library.libraryFor(req.user.id, req.spotify, profile).catch((err) => { console.error('library:', err.message); return null; });
+  }
+  const hidden = library.hiddenFor(req.user.id);
+  res.json(await engine.recommend(req.spotify, profile, { adventure, library: lib, hidden: hidden.artists }));
 }));
+
+// "Not for me": hide an artist (from New artists) or a single song (from From your artists).
+app.post('/api/feedback', requireUser, (req, res) => {
+  const kind = req.body.kind;
+  const value = String(req.body.value || '').trim().slice(0, 200);
+  if (!['artist', 'track'].includes(kind) || !value) return res.status(400).json({ error: 'Nothing to hide.' });
+  library.hideForUser(req.user.id, kind, value, req.body.label);
+  res.json({ ok: true });
+});
+app.post('/api/feedback/reset', requireUser, (req, res) => {
+  res.json({ cleared: library.clearHidden(req.user.id) });
+});
 
 app.get('/api/genres', requireUser, requireSpotify, wrap(async (req, res) => {
   const profile = await profileFor(req.user.id, req.spotify);
@@ -259,7 +277,7 @@ const itemTrack = (it) => {
 
 app.get('/api/playlists', ...playlistApi, wrap(async (req, res) => {
   const { lib } = await libraryOf(req, req.query.refresh === '1');
-  res.json({ playlists: lib.playlists, likedCount: lib.likedCount });
+  res.json({ playlists: lib.playlists, likedCount: lib.likedCount, notice: lib.notice });
 }));
 
 app.get('/api/playlists/:id', ...playlistApi, wrap(async (req, res) => {
@@ -378,7 +396,9 @@ app.post('/api/playlists', ...playlistApi, wrap(async (req, res) => {
 // Songs by artists you already listen to that aren't in your library yet.
 app.get('/api/unheard', ...playlistApi, wrap(async (req, res) => {
   const { profile, lib } = await libraryOf(req);
-  res.json({ tracks: await library.unheardFromArtists(req.spotify, profile, lib) });
+  const hidden = library.hiddenFor(req.user.id).tracks;
+  const tracks = await library.unheardFromArtists(req.spotify, profile, lib);
+  res.json({ tracks: tracks.filter((t) => !hidden.has(t.id)), notice: lib.notice });
 }));
 
 // ---------- Pages ----------

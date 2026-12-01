@@ -130,6 +130,12 @@ $('#accountBtn').addEventListener('click', (e) => {
   $('#accountBtn').setAttribute('aria-expanded', String(!menu.classList.contains('hidden')));
 });
 document.addEventListener('click', (e) => { if (!e.target.closest('.side-foot')) $('#accountMenu').classList.add('hidden'); });
+$('#resetHiddenBtn').addEventListener('click', async () => {
+  $('#accountMenu').classList.add('hidden');
+  if (!confirm('Bring back all artists and songs you marked "Not for me"?')) return;
+  const r = await post('/api/feedback/reset').catch(handleError);
+  if (r) toast(r.cleared ? `Unhid ${r.cleared} item${r.cleared === 1 ? '' : 's'}` : 'Nothing was hidden');
+});
 $('#logoutBtn').addEventListener('click', async () => { await post('/api/logout'); location.href = '/'; });
 $('#disconnectBtn').addEventListener('click', async () => { await post('/api/spotify/disconnect'); location.href = '/app'; });
 $('#deleteBtn').addEventListener('click', async () => {
@@ -499,7 +505,7 @@ function recCard(t) {
   return `<article class="rec">
     <div class="cover">
       ${art(t.image, t.album || t.name)}
-      <button class="x" data-dismiss="${esc(t.id)}" aria-label="Not for me" title="Not for me">${icon.x}</button>
+      <button class="x" data-dismiss="${esc(t.id)}" data-artist="${esc(t.artists[0] || '')}" data-title="${esc(t.name)}" aria-label="Not for me" title="Not for me">${icon.x}</button>
       ${canAdd ? `<button class="add" data-add="${esc(t.uri)}" data-title="${esc(t.name)}" aria-label="Add ${esc(t.name)} to a playlist" title="Add to playlist">${icon.plus}</button>` : ''}
       ${!t.demo && t.id ? `<button class="play" data-play="${esc(t.id)}" aria-label="Preview ${esc(t.name)}">${icon.play}</button>` : ''}
     </div>
@@ -531,7 +537,12 @@ function wireRecs(root) {
     const card = b.closest('.rec');
     card.classList.add('gone');
     setTimeout(() => card.remove(), 300);
-    toast("Got it. We'll skip that one.");
+    // Remember it on the server: hide the artist for new-artist picks, just the song otherwise.
+    const byArtist = state.forMode !== 'unheard' && b.dataset.artist && !state.me.spotify.demo;
+    post('/api/feedback', byArtist
+      ? { kind: 'artist', value: b.dataset.artist, label: b.dataset.artist }
+      : { kind: 'track', value: b.dataset.dismiss, label: b.dataset.title }).catch(() => {});
+    toast(byArtist ? `Got it. No more ${b.dataset.artist}.` : "Got it. We'll skip that one.");
   }));
   wireAddButtons(root);
   $$('[data-genre]', root).forEach((b) => b.addEventListener('click', () => openGenre(b.dataset.genre)));
@@ -670,6 +681,7 @@ async function getPlaylists(force = false) {
     const data = await api(`/api/playlists${force ? '?refresh=1' : ''}`);
     state.playlists = data.playlists;
     state.likedCount = data.likedCount;
+    state.playlistNotice = data.notice;
   }
   return state.playlists;
 }
@@ -704,7 +716,7 @@ async function renderPlaylists(el) {
     </a>`;
   el.innerHTML = `
     <div class="page-head rv">
-      <div><h1>Playlists</h1><p>${lists.length} playlists and ${state.likedCount} liked songs. Open one to clean it up or find songs that fit.</p></div>
+      <div><h1>Playlists</h1><p>${lists.length} playlists and ${state.likedCount} liked songs. Open one to clean it up or find songs that fit.</p>${state.playlistNotice ? `<p class="soft-note">${esc(state.playlistNotice)}</p>` : ''}</div>
       <button class="btn dark" id="newPl">${icon.plus} New playlist</button>
     </div>
     ${mine.length ? `<h3 class="sub-h rv">Made by you</h3><div class="pl-grid">${mine.map(card).join('')}</div>` : ''}

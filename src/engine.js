@@ -1,7 +1,7 @@
 // Listening analysis + discovery engine.
 // Works only from endpoints still open to new Spotify apps (top items, recently played, search),
 // so it does its own recommending instead of relying on Spotify's retired /recommendations API.
-import { similarCandidates, spotifyTrackFor, mapLimit } from './similar.js';
+import { similarCandidates, spotifyTrackFor, mapLimit, norm } from './similar.js';
 
 export const FAMILIES = [
   { name: 'Metal', color: '#5c5a57', keywords: ['metal', 'djent', 'doom', 'sludge', 'thrash'],
@@ -240,7 +240,7 @@ function wildcardGenres(profile) {
     .map((f) => ({ name: f.genres[Math.floor(Math.random() * f.genres.length)], family: f.name }));
 }
 
-async function recommendByGenre(client, profile, { adventure = 40, limit = 24, noComfort = false } = {}) {
+async function recommendByGenre(client, profile, { adventure = 40, limit = 24, noComfort = false, avoidNames = new Set() } = {}) {
   const a = adventure;
   const comfortP = a <= 50 ? 1 - 1.5 * a / 100 : 0.25 - 0.5 * (a - 50) / 100;
   const wildP = a <= 50 ? 0.3 * a / 100 : 0.15 + 1.1 * (a - 50) / 100;
@@ -296,7 +296,7 @@ async function recommendByGenre(client, profile, { adventure = 40, limit = 24, n
       items = (retry?.tracks?.items || []).filter(Boolean);
     }
     const fresh = items
-      .filter((t) => !knownT.has(t.id) && !(t.artists || []).some((ar) => knownA.has(ar.id)))
+      .filter((t) => !knownT.has(t.id) && !(t.artists || []).some((ar) => knownA.has(ar.id) || avoidNames.has(norm(ar.name))))
       .map(slimTrack);
     if (target !== null) {
       fresh.sort((x, y) => (Math.abs((x.popularity ?? target) - target) + Math.random() * 15)
@@ -366,25 +366,38 @@ function weightedSample(items, n, weightOf) {
  * (via Deezer's related-artists data); the adventure dial trades those for deeper cuts,
  * neighbouring genres and wildcards. Demo accounts use genre search only.
  */
-export async function recommend(client, profile, { adventure = 40 } = {}) {
+export async function recommend(client, profile, { adventure = 40, library = null, hidden = new Set() } = {}) {
   const a = adventure;
   const TOTAL = 24;
+  const avoidNames = new Set([...(library?.artistNorms || []), ...hidden]);
   if (client.isDemo) return recommendByGenre(client, profile, { adventure: a });
 
   let cands = [];
-  try { cands = await similarCandidates(profile); } catch (err) { console.error('similar artists:', err.message); }
-  if (cands.length < 8) return recommendByGenre(client, profile, { adventure: a });
+  try { cands = await similarCandidates(profile, { library, hidden }); } catch (err) { console.error('similar artists:', err.message); }
+  if (cands.length < 8) return recommendByGenre(client, profile, { adventure: a, avoidNames });
 
   // How many slots go to similar artists: all of them up to the middle of the dial, ~40% at the far end.
-  const nSim = a <= 50 ? TOTAL : Math.round(TOTAL * (1 - ((a - 50) / 100) * 1.2));
-  // Further along the dial, skip past the most obvious matches and favour less famous artists.
-  const skip = Math.min(Math.round((a / 100) * cands.length * 0.5), Math.max(cands.length - nSim * 2, 0));
-  const pool = cands.slice(skip, skip + nSim * 3);
-  // Near 0 fame barely matters; near 100 an artist with 1,000x the fans is ~20x less likely to be picked.
-  const fameDamp = (c) => Math.pow((c.fans || 0) + 100, (a / 100) * 0.45);
-  const chosen = weightedSample(pool, nSim + 8, (c) => c.score / fameDamp(c));
+  // Genre-search picks are the least accurate source, so they only come in at the far end:
+  // all similar artists up to 70, about half by 100.
+  const nSim = a <= 70 ? TOTAL : Math.round(TOTAL * (1 - ((a - 70) / 30) * 0.5));
+  let chosen;
+  if (a <= 50) {
+    // Stay close to the best matches; a little variety from a slightly wider pool as the dial rises.
+    // (Measured: the old "skip ahead + shuffle" here found ~3x fewer artists you'd actually like.)
+    const pool = cands.slice(0, Math.round(nSim * (1.25 + a / 50)) + 8);
+    chosen = weightedSample(pool, nSim + 8, (c) => c.score ** 2);
+  } else {
+    // Past the middle: skip the most obvious matches and favour less famous artists, more so further out.
+    const t = (a - 50) / 50;
+    const skip = Math.min(Math.round(t * cands.length * 0.5), Math.max(cands.length - nSim * 2, 0));
+    const pool = cands.slice(skip, skip + nSim * 3);
+    const fameDamp = (c) => Math.pow((c.fans || 0) + 100, t * 0.45);
+    chosen = weightedSample(pool, nSim + 8, (c) => c.score / fameDamp(c));
+  }
+  // Keep best-ranked first among the chosen, so the top row is the strongest.
+  chosen.sort((x, y) => y.score - x.score);
 
-  const knownT = new Set(profile.knownTrackIds);
+  const knownT = new Set([...profile.knownTrackIds, ...(library?.ids || [])]);
   const knownA = new Set(profile.knownArtistIds);
   const found = await mapLimit(chosen, 6, (c) => spotifyTrackFor(client, c.name, knownT));
   const simTracks = [];
@@ -397,7 +410,7 @@ export async function recommend(client, profile, { adventure = 40 } = {}) {
   // Fill the rest from neighbouring genres and wildcards.
   const rest = TOTAL - simTracks.length;
   const genreRecs = rest > 0
-    ? await recommendByGenre(client, profile, { adventure: Math.max(a, 50), limit: rest, noComfort: true })
+    ? await recommendByGenre(client, profile, { adventure: Math.max(a, 50), limit: rest, noComfort: true, avoidNames })
     : { tracks: [] };
   const seen = new Set(simTracks.flatMap((t) => t.artistIds));
   const extra = genreRecs.tracks.filter((t) => !t.artistIds.some((id) => seen.has(id)));

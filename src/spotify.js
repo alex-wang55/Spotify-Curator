@@ -60,10 +60,18 @@ export function createClient(accessToken) {
       headers: { Authorization: `Bearer ${accessToken}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (res.status === 429 && !retried) {
-      const wait = Math.min(Number(res.headers.get('retry-after') || 1), 5) * 1000;
-      await new Promise((r) => setTimeout(r, wait));
-      return call(method, pathname, { params, body }, true);
+    if (res.status === 429) {
+      const retryAfter = Number(res.headers.get('retry-after') || 1);
+      // Short limits: wait and retry once. Long ones (Spotify can block an endpoint for hours): give up now.
+      if (!retried && retryAfter <= 10) {
+        await new Promise((r) => setTimeout(r, retryAfter * 1000));
+        return call(method, pathname, { params, body }, true);
+      }
+      const hours = retryAfter / 3600;
+      const when = hours >= 1.5 ? `about ${Math.round(hours)} hours` : retryAfter >= 90 ? `about ${Math.round(retryAfter / 60)} minutes` : 'a moment';
+      const err = new SpotifyError(429, `Spotify is limiting requests from this app right now. Try again in ${when}.`);
+      err.retryAfter = retryAfter;
+      throw err;
     }
     if (res.status === 204 || res.status === 201 && res.headers.get('content-length') === '0') return null;
     if (!res.ok) {
