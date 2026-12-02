@@ -557,12 +557,14 @@ async function renderExplore(el) {
   state.genres = state.genres || await api('/api/genres').catch(handleError);
   if (!state.genres) return (el.innerHTML = '');
   const { families, yourOtherGenres } = state.genres;
-  const sorted = families.slice().sort((a, b) => a.yourShare - b.yourShare);
+  // Most-listened families first; within each, the genres you play most lead.
+  const sorted = families.slice().sort((a, b) => b.yourShare - a.yourShare);
+  const byShare = (gs) => gs.slice().sort((a, b) => (b.share || 0) - (a.share || 0));
   const total = families.reduce((n, f) => n + f.genres.length, 0);
 
   el.innerHTML = `
     <div class="page-head rv">
-      <div><h1>Explore genres</h1><p>${total} genres across ${families.length} families. Ones you already listen to have a green dot, and the families you've barely touched come first.</p></div>
+      <div><h1>Explore genres</h1><p>${total} genres across ${families.length} families. Sorted by how much you listen to them; ones you already play have a green dot.</p></div>
       <button class="btn" id="surprise">${icon.shuffle} Surprise me</button>
     </div>
     <form class="search rv" id="genreSearch">
@@ -577,7 +579,7 @@ async function renderExplore(el) {
             <h3><i></i>${esc(f.name)}</h3>
             <div class="sub">${f.yourShare < 0.005 ? '<span class="new">New to you</span>' : f.yourShare < 0.02 ? `<span class="new">Barely touched</span> · ${pct(f.yourShare)}` : `${pct(f.yourShare)} of your listening`}</div>
           </div>
-          <div class="chips">${f.genres.map((g) => `<button class="chip ${g.yours ? 'yours' : ''}" data-genre="${esc(g.name)}">${esc(g.name)}</button>`).join('')}</div>
+          <div class="chips">${byShare(f.genres).map((g) => `<button class="chip ${g.yours ? 'yours' : ''}" data-genre="${esc(g.name)}">${esc(g.name)}</button>`).join('')}</div>
         </div>`).join('')}
       ${yourOtherGenres.length ? `
         <div class="fam-row rv" style="--c:var(--ink)">

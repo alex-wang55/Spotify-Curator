@@ -439,7 +439,7 @@ export function genreMap(profile) {
     families: FAMILIES.map((f) => ({
       name: f.name, color: f.color,
       yourShare: profile.families.find((x) => x.name === f.name)?.share || 0,
-      genres: f.genres.map((g) => ({ name: g, yours: share.has(g) })),
+      genres: f.genres.map((g) => ({ name: g, yours: share.has(g), share: share.get(g) || 0 })),
     })),
     yourOtherGenres: profile.genres.filter((g) => !curated.has(g.name)).slice(0, 30).map((g) => g.name),
   };
