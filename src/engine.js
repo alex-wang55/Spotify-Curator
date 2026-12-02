@@ -2,6 +2,7 @@
 // Works only from endpoints still open to new Spotify apps (top items, recently played, search),
 // so it does its own recommending instead of relying on Spotify's retired /recommendations API.
 import { similarCandidates, spotifyTrackFor, mapLimit, norm } from './similar.js';
+import { trackKey } from './library.js';
 
 export const FAMILIES = [
   { name: 'Metal', color: '#5c5a57', keywords: ['metal', 'djent', 'doom', 'sludge', 'thrash'],
@@ -399,7 +400,8 @@ export async function recommend(client, profile, { adventure = 40, library = nul
 
   const knownT = new Set([...profile.knownTrackIds, ...(library?.ids || [])]);
   const knownA = new Set(profile.knownArtistIds);
-  const found = await mapLimit(chosen, 6, (c) => spotifyTrackFor(client, c.name, knownT));
+  const heard = (t) => !!library?.keys?.has(trackKey(t.name, t.artists?.[0]?.name || ''));
+  const found = await mapLimit(chosen, 6, (c) => spotifyTrackFor(client, c.name, knownT, { deezerId: c.id, fans: c.fans, isHeard: heard }));
   const simTracks = [];
   found.forEach((t, i) => {
     if (!t || simTracks.length >= nSim || (t.artists || []).some((ar) => knownA.has(ar.id))) return;

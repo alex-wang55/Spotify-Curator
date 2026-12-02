@@ -32,6 +32,10 @@ db.exec(`
 if (!db.prepare('PRAGMA table_info(liked_tracks)').all().some((c) => c.name === 'artist')) {
   db.exec('ALTER TABLE liked_tracks ADD COLUMN artist TEXT');
 }
+// Migration: when each song was liked, so recent saves count for more than old ones.
+if (!db.prepare('PRAGMA table_info(liked_tracks)').all().some((c) => c.name === 'added_at')) {
+  db.exec('ALTER TABLE liked_tracks ADD COLUMN added_at INTEGER');
+}
 
 const LIB_TTL = 20 * 60_000;
 const libraries = new Map(); // userId -> { at, promise }
@@ -46,8 +50,8 @@ export function libraryFor(userId, client, profile, { force = false } = {}) {
 }
 export const forgetLibrary = (userId) => libraries.delete(userId);
 
-const likedRows = db.prepare('SELECT track_id, key, artist FROM liked_tracks WHERE user_id = ?');
-const insertLiked = db.prepare('INSERT OR REPLACE INTO liked_tracks (user_id, track_id, key, artist) VALUES (?, ?, ?, ?)');
+const likedRows = db.prepare('SELECT track_id, key, artist, added_at FROM liked_tracks WHERE user_id = ?');
+const insertLiked = db.prepare('INSERT OR REPLACE INTO liked_tracks (user_id, track_id, key, artist, added_at) VALUES (?, ?, ?, ?, ?)');
 const getSnap = db.prepare('SELECT snapshot_id, tracks FROM playlist_snapshots WHERE playlist_id = ?');
 const putSnap = db.prepare('INSERT OR REPLACE INTO playlist_snapshots (playlist_id, snapshot_id, tracks) VALUES (?, ?, ?)');
 const getLists = db.prepare('SELECT json, fetched_at FROM user_playlists WHERE user_id = ?');
@@ -65,13 +69,13 @@ function inTransaction(fn) {
  */
 async function syncLiked(userId, client) {
   const saved = likedRows.all(userId);
-  const known = new Map(saved.map((r) => [r.track_id, { key: r.key, artist: r.artist }]));
-  const needsNames = saved.some((r) => !r.artist);
+  const known = new Map(saved.map((r) => [r.track_id, { key: r.key, artist: r.artist, addedAt: r.added_at }]));
+  const needsNames = saved.some((r) => !r.artist || !r.added_at);
   const rowOf = (it) => {
     const t = it?.track;
     if (!t?.id) return null;
     const artist = t.artists?.[0]?.name || '';
-    return [t.id, { key: trackKey(t.name, artist), artist }];
+    return [t.id, { key: trackKey(t.name, artist), artist, addedAt: Date.parse(it.added_at) || null }];
   };
 
   let offset = 0, total = 0;
@@ -85,7 +89,7 @@ async function syncLiked(userId, client) {
     offset += rows.length;
     if (!rows.length || unseen.length < rows.length || offset >= total) break; // reached songs we already have
   }
-  if (fresh.length) inTransaction(() => fresh.forEach(([id, v]) => { insertLiked.run(userId, id, v.key, v.artist); known.set(id, v); }));
+  if (fresh.length) inTransaction(() => fresh.forEach(([id, v]) => { insertLiked.run(userId, id, v.key, v.artist, v.addedAt); known.set(id, v); }));
   if (known.size === total && !needsNames) return { known, total };
 
   // Re-read the whole list, gently (Spotify limits how fast new apps can call it).
@@ -96,7 +100,7 @@ async function syncLiked(userId, client) {
   for (const p of pages) for (const it of p?.items || []) { const r = rowOf(it); if (r) all.set(r[0], r[1]); }
   inTransaction(() => {
     db.prepare('DELETE FROM liked_tracks WHERE user_id = ?').run(userId);
-    for (const [id, v] of all) insertLiked.run(userId, id, v.key, v.artist);
+    for (const [id, v] of all) insertLiked.run(userId, id, v.key, v.artist, v.addedAt);
   });
   return { known: all, total };
 }
@@ -141,17 +145,10 @@ async function buildLibrary(userId, client, profile) {
   ]);
   const ids = new Set(profile.knownTrackIds);
   const keys = new Set();
-  const artistCounts = new Map(); // normalized artist -> { name, count } from liked songs
-  for (const [id, v] of liked.known) {
-    ids.add(id);
-    keys.add(v.key);
-    if (v.artist) {
-      const k = norm(v.artist);
-      const e = artistCounts.get(k) || { name: v.artist, count: 0 };
-      e.count++;
-      artistCounts.set(k, e);
-    }
-  }
+  // normalized artist -> { name, count, fresh } from liked songs; "fresh" counts recent saves more
+  // (a song liked today counts 1, one liked four months ago about 0.37).
+  const artistCounts = likedArtists(liked.known.values());
+  for (const [id, v] of liked.known) { ids.add(id); keys.add(v.key); }
   for (const r of Object.values(profile.ranges)) for (const t of r.tracks) keys.add(trackKey(t.name, t.artists[0] || ''));
   profile.recent.forEach((r) => keys.add(trackKey(r.name, r.artist)));
 
@@ -170,6 +167,20 @@ async function buildLibrary(userId, client, profile) {
     playlists: lists.map((l) => l.sum),
     notice: playlists.notice,
   };
+}
+
+const FRESH_DAYS = 120;
+export function likedArtists(rows, now = Date.now()) {
+  const out = new Map();
+  for (const v of rows) {
+    if (!v.artist) continue;
+    const k = norm(v.artist);
+    const e = out.get(k) || { name: v.artist, count: 0, fresh: 0 };
+    e.count++;
+    if (v.addedAt) e.fresh += Math.exp(-(now - v.addedAt) / (FRESH_DAYS * 86_400_000));
+    out.set(k, e);
+  }
+  return out;
 }
 
 export function summarizePlaylist(p, myId) {

@@ -40,10 +40,39 @@ export async function relatedFor(name) {
   let related = [];
   if (match) {
     const rel = await deezer(`/artist/${match.id}/related?limit=25`);
-    related = (rel.data || []).map((a) => ({ name: a.name, fans: a.nb_fan || 0 }));
+    related = (rel.data || []).map((a) => ({ name: a.name, fans: a.nb_fan || 0, id: a.id }));
   }
   putRow.run(key, JSON.stringify(related), Date.now());
   return related;
+}
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS artist_top (
+    artist     TEXT PRIMARY KEY,   -- normalized artist name
+    titles     TEXT NOT NULL,      -- JSON [title, ...] most popular first
+    fetched_at INTEGER NOT NULL
+  );
+`);
+const getTop = db.prepare('SELECT titles, fetched_at FROM artist_top WHERE artist = ?');
+const putTop = db.prepare('INSERT OR REPLACE INTO artist_top (artist, titles, fetched_at) VALUES (?, ?, ?)');
+
+/** An artist's most popular songs (Deezer's ranking), cached for two weeks. */
+export async function topTitlesFor(name, deezerId = null) {
+  const key = norm(name);
+  const row = getTop.get(key);
+  if (row && Date.now() - row.fetched_at < TTL) return JSON.parse(row.titles);
+  let id = deezerId;
+  if (!id) {
+    const found = await deezer(`/search/artist?q=${encodeURIComponent(name)}&limit=5`);
+    id = (found.data || []).find((a) => norm(a.name) === key)?.id;
+  }
+  let titles = [];
+  if (id) {
+    const top = await deezer(`/artist/${id}/top?limit=10`);
+    titles = (top.data || []).filter((t) => norm(t.artist?.name || '') === key).map((t) => t.title_short || t.title);
+  }
+  putTop.run(key, JSON.stringify(titles), Date.now());
+  return titles;
 }
 
 async function mapLimit(items, limit, fn) {
@@ -75,19 +104,29 @@ export async function similarCandidates(profile, { library = null, hidden = new 
     const prev = seedW.get(k);
     seedW.set(k, { name: prev?.name || name, w: (prev?.w || 0) + w });
   };
-  // Top artists, weighted toward recent listening...
-  for (const [range, rw] of [['short', 1.2], ['medium', 1.0], ['long', 0.6]]) {
+  // What you're into *now* leads. All-time favourites you've drifted away from (say, a genre you
+  // played a lot last year) barely count, so they don't flood the picks.
+  // Last ~50 plays: the strongest signal of current taste.
+  const plays = new Map();
+  for (const r of profile.recent || []) if (r.artist) plays.set(r.artist, (plays.get(r.artist) || 0) + 1);
+  const maxPlays = Math.max(1, ...plays.values());
+  for (const [name, n] of plays) addSeed(name, 0.6 + 0.9 * Math.sqrt(n / maxPlays));
+  // Top artists: last 4 weeks most, last 6 months some, all-time only a touch...
+  for (const [range, rw] of [['short', 1.5], ['medium', 1.0], ['long', 0.45]]) {
     profile.ranges[range].artists.slice(0, 12).forEach((a, i) => addSeed(a.name, rw * (1 - i / 12)));
   }
   // ...the rest of the top 50 with a lighter touch...
-  for (const [range, rw] of [['short', 0.5], ['medium', 0.4], ['long', 0.3]]) {
+  for (const [range, rw] of [['short', 0.5], ['medium', 0.4], ['long', 0.2]]) {
     profile.ranges[range].artists.forEach((a, i) => { if (!seedW.has(norm(a.name))) addSeed(a.name, rw * (1 - i / 50)); });
   }
-  // ...and the artists you've saved the most songs by.
+  // ...and artists you've been liking songs by lately (recent likes count far more than old ones).
   if (library?.artistCounts?.size) {
-    const most = [...library.artistCounts.values()].sort((a, b) => b.count - a.count).slice(0, 24);
-    const maxC = most[0].count;
-    for (const v of most) addSeed(v.name, 0.35 + 0.65 * Math.log(1 + v.count) / Math.log(1 + maxC));
+    const vals = [...library.artistCounts.values()];
+    const dated = vals.some((v) => v.fresh > 0);
+    const by = dated ? (v) => v.fresh : (v) => v.count;
+    const most = vals.sort((a, b) => by(b) - by(a)).slice(0, 24).filter((v) => by(v) > (dated ? 0.3 : 0));
+    const maxV = most.length ? by(most[0]) : 1;
+    for (const v of most) addSeed(v.name, (dated ? 1 : 0.5) * (0.3 + 0.7 * Math.log(1 + by(v)) / Math.log(1 + maxV)));
   }
   const seeds = [...seedW.values()].sort((a, b) => b.w - a.w).slice(0, library ? 40 : 16);
 
@@ -105,7 +144,7 @@ export async function similarCandidates(profile, { library = null, hidden = new 
     list.forEach((r, j) => {
       const k = norm(r.name);
       if (!k || known.has(k)) return;
-      const c = cands.get(k) || { name: r.name, fans: r.fans, score: 0, via: [] };
+      const c = cands.get(k) || { name: r.name, fans: r.fans, id: r.id, score: 0, via: [] };
       c.score += seed.w * (1 - (j / list.length) * 0.7);
       c.via.push({ name: seed.name, w: seed.w });
       cands.set(k, c);
@@ -117,27 +156,60 @@ export async function similarCandidates(profile, { library = null, hidden = new 
   const head = ranked.slice(0, 60);
   const back = await mapLimit(head, 4, (c) => relatedFor(c.name));
   head.forEach((c, i) => {
-    c.backLinks = (back[i] || []).filter((r) => seedW.has(norm(r.name))).length;
-    c.score *= 1 + 0.25 * c.backLinks;
+    // Weighted by how much you play each of those favourites now.
+    const links = (back[i] || []).map((r) => seedW.get(norm(r.name))).filter(Boolean);
+    c.backLinks = links.length;
+    c.score *= 1 + 0.25 * links.reduce((s, l) => s + Math.min(l.w, 1.5), 0);
+    // A one-way link (none of the people you play list them back) is weaker evidence.
+    if (!links.length) c.score *= 0.6;
   });
+  // In a big library, a hugely famous artist you've never saved a single song by is most likely
+  // one you've heard and passed on (a small artist missing just means you haven't found them yet).
+  const libSize = library?.ids?.size || 0;
+  if (libSize >= 500) {
+    for (const c of ranked) {
+      if (c.fans > 1_000_000) c.score *= 0.35;
+      else if (c.fans > 400_000) c.score *= 0.7;
+    }
+  }
 
   return ranked
     .sort((a, b) => b.score - a.score)
-    .map((c) => ({ ...c, via: c.via.sort((a, b) => b.w - a.w).map((v) => v.name) }));
+    .map((c) => ({ ...c, via: [...new Set(c.via.sort((a, b) => b.w - a.w).map((v) => v.name))] }));
 }
 
-/** Find a playable Spotify track by this exact artist. */
-export async function spotifyTrackFor(client, artistName, knownTrackIds) {
-  const res = await client.searchTracks(`artist:"${artistName.replace(/"/g, '')}"`, 0);
+// Remixes, sped-up/slowed edits, live and instrumental versions: we want the original recording.
+const ALT = /\b(remix|sped up|slowed|reverb|live|instrumental|acapella|a cappella|karaoke|edit)\b/i;
+const titleKey = (s) => norm(String(s).replace(/\s*[([（【].*$/, '').replace(/\s+-\s+.*$/, ''));
+
+/**
+ * A playable Spotify track by this exact artist: one of their most popular songs (by Deezer's
+ * chart of their listeners) that you haven't heard, falling back to Spotify's own search order.
+ * `isHeard(track)` lets the caller skip songs you have in another version.
+ */
+export async function spotifyTrackFor(client, artistName, knownTrackIds, { deezerId = null, fans = 0, isHeard = () => false } = {}) {
   const key = norm(artistName);
-  const items = (res?.tracks?.items || []).filter((t) => t && norm(t.artists?.[0]?.name) === key && !knownTrackIds.has(t.id));
+  const artistQ = artistName.replace(/"/g, '');
+  const fits = (t) => t && norm(t.artists?.[0]?.name || '') === key && !knownTrackIds.has(t.id) && !isHeard(t) && !ALT.test(t.name);
+
+  let titles = [];
+  try { titles = (await topTitlesFor(artistName, deezerId)).filter((x) => !ALT.test(x)); } catch { /* Deezer down: use search order */ }
+  // Their biggest songs, with a little variety: one of the top three you haven't heard. For very
+  // famous artists, skip the one or two hits you've almost certainly heard already.
+  const candidates = titles.slice(fans > 1_000_000 ? 2 : fans > 400_000 ? 1 : 0, 8);
+  if (candidates.length) { // one targeted search, then the plain search below (keeps Spotify calls low)
+    const pick = candidates.splice(Math.floor(Math.random() * Math.min(candidates.length, 3)), 1)[0];
+    const res = await client.searchTracks(`track:"${pick.replace(/"/g, '')}" artist:"${artistQ}"`, 0);
+    const want = titleKey(pick);
+    const items = (res?.tracks?.items || []).filter(fits);
+    const hit = items.find((t) => titleKey(t.name) === want) || null;
+    if (hit) return hit;
+  }
+
+  const res = await client.searchTracks(`artist:"${artistQ}"`, 0);
+  const items = (res?.tracks?.items || []).filter(fits);
   if (!items.length) return null;
-  // Prefer the original recording over remixes, sped-up/slowed edits, live and instrumental versions.
-  const alt = /\b(remix|sped up|slowed|reverb|live|instrumental|acapella|a cappella|karaoke|edit)\b/i;
-  const originals = items.filter((t) => !alt.test(t.name));
-  const pool = originals.length ? originals : items;
-  // Spotify orders by relevance (roughly popularity): pick from the top few for some variety.
-  return pool[Math.floor(Math.random() * Math.min(pool.length, 3))];
+  return items[Math.floor(Math.random() * Math.min(items.length, 3))];
 }
 
 export { mapLimit };
