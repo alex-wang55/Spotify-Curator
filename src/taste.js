@@ -60,18 +60,45 @@ export function tasteSignals(userId, library, hiddenArtists = new Set()) {
     e[field]++;
     perSeed.set(k, e);
   };
+  const hearted = new Set(getKept.all(userId).map((k) => k.artist));
   for (const r of rows) {
     const via = JSON.parse(r.via);
     if (hiddenArtists.has(r.artist)) {
       skipped.push(r.name);
       via.forEach((s) => bump(s, 'skipped'));
-    } else if (library?.artistNorms?.has(r.artist)) {
+    } else if (hearted.has(r.artist) || library?.artistNorms?.has(r.artist)) {
       kept.push(r.name);
       via.forEach((s) => bump(s, 'kept'));
     }
   }
+  const logged = new Set(rows.map((r) => r.artist));
+  for (const k of getKept.all(userId)) if (!logged.has(k.artist) && !hiddenArtists.has(k.artist)) kept.push(k.name);
   // Each keeper adds 25% to the favourites that led to it, each skip takes off 20%, within 0.4x-2x.
   const seedAdjust = new Map();
   for (const [k, e] of perSeed) seedAdjust.set(k, Math.max(0.4, Math.min(2, 1 + 0.25 * e.kept - 0.2 * e.skipped)));
   return { kept, skipped, seedAdjust, shown: rows.length };
 }
+
+// ---- "Keep": a heart on a pick says "more like this" straight away, without liking it on Spotify.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS kept_artists (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    artist  TEXT NOT NULL,     -- normalized artist name
+    name    TEXT NOT NULL,
+    at      INTEGER NOT NULL,
+    PRIMARY KEY (user_id, artist)
+  );
+`);
+const putKept = db.prepare('INSERT OR REPLACE INTO kept_artists (user_id, artist, name, at) VALUES (?, ?, ?, ?)');
+const delKept = db.prepare('DELETE FROM kept_artists WHERE user_id = ? AND artist = ?');
+const getKept = db.prepare('SELECT artist, name FROM kept_artists WHERE user_id = ? ORDER BY at');
+
+/** Mark (or unmark) an artist as one you want more like. */
+export function keepArtist(userId, name, on = true) {
+  const k = norm(name || '');
+  if (!k) return false;
+  if (on) putKept.run(userId, k, String(name).slice(0, 200), Date.now());
+  else delKept.run(userId, k);
+  return true;
+}
+export const keptArtists = (userId) => getKept.all(userId);

@@ -95,7 +95,7 @@ async function boot() {
   $('#cmdBtn').classList.remove('hidden');
   state.ready = true;
   const fromHash = location.hash.slice(1);
-  switchView(['overview', 'discover', 'explore', 'playlists'].includes(fromHash) ? fromHash : 'overview');
+  switchView(['overview', 'discover', 'feed', 'explore', 'playlists'].includes(fromHash) ? fromHash : 'overview');
 }
 
 function renderAccount() {
@@ -218,6 +218,7 @@ $$('[data-view]').forEach((b) => b.addEventListener('click', () => {
 }));
 
 async function switchView(view) {
+  if (state.view !== view) stopPreview(); // leaving a page stops its preview
   state.view = view;
   history.replaceState(null, '', `#${view}`);
   $$('[data-view]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.view === view)));
@@ -233,6 +234,7 @@ async function switchView(view) {
   }
   if (view === 'overview') renderOverview(el);
   if (view === 'discover' && !el.dataset.ready) renderDiscover(el);
+  if (view === 'feed') { if (!el.dataset.ready) renderFeed(el); else resumeFeed(); }
   if (view === 'explore' && !el.dataset.ready) renderExplore(el);
   if (view === 'playlists' && !el.dataset.ready) renderPlaylists(el);
 }
@@ -264,7 +266,7 @@ function renderOverview(el) {
 
   el.innerHTML = `
     <div class="page-head rv">
-      <div><h1>${greeting()}, ${first}</h1><p>Your listening report, built from the last 4 weeks, 6 months and all time.</p></div>
+      <div><h1>${greeting()}, ${first}</h1><p>Your listening report, built from the last 4 weeks, 6 months and all time.${p.history?.plays ? ` Saving your plays since ${new Date(p.history.since).toLocaleDateString('en', { month: 'short', day: 'numeric' })} (${p.history.plays.toLocaleString()} so far), so picks follow what you play.` : ''}</p></div>
       <button class="btn sm" id="refreshInline">${icon.refresh} Refresh</button>
     </div>
 
@@ -588,7 +590,7 @@ async function togglePreview(b) {
   if (preview.btn !== b) return; // another song was started meanwhile
   if (!clip) {
     b.classList.remove('pv-wait');
-    const box = b.closest('.rec, .rv, .trk-wrap')?.querySelector('.player');
+    const box = b.closest('.rec, .rv, .trk-wrap, .fcard')?.querySelector('.player');
     if (box && b.dataset.play) { box.innerHTML = embed(b.dataset.play); preview.embedBox = box; }
     else { stopPreview(); toast('No preview for this one.'); }
     return;
@@ -633,6 +635,407 @@ function wireRecs(root) {
   wireAddButtons(root);
   $$('[data-genre]', root).forEach((b) => b.addEventListener('click', () => openGenre(b.dataset.genre)));
 }
+
+
+// =========================================================
+// discover feed: scroll through songs, each plays its preview when it's on screen
+// =========================================================
+const feed = { tracks: [], loading: false, active: -1, kept: new Set(), ended: false, settle: 0, genre: localStorage.getItem('dc.feedGenre') || '', genres: null, req: 0 };
+const capWords = (g) => String(g).replace(/(^|[\s-])(\p{L})/gu, (m, a, b) => a + b.toUpperCase()).replace(/\bR&b\b/, 'R&B');
+const saveFeedGenre = (name) => { try { if (name) localStorage.setItem('dc.feedGenre', name); else localStorage.removeItem('dc.feedGenre'); } catch { /* private mode */ } };
+// Artist mode: songs by one artist ({ name, id } or null), remembered like the genre.
+feed.artist = (() => { try { return JSON.parse(localStorage.getItem('dc.feedArtist')) || null; } catch { return null; } })();
+const saveFeedArtist = (a) => { try { if (a) localStorage.setItem('dc.feedArtist', JSON.stringify(a)); else localStorage.removeItem('dc.feedArtist'); } catch { /* private mode */ } };
+const feedLabel = () => feed.artist ? feed.artist.name : feed.genre ? capWords(feed.genre) : 'All my taste';
+const feedLoadingText = () => feed.artist ? `Finding songs by ${feed.artist.name}` : feed.genre ? `Finding ${capWords(feed.genre)} songs for you` : 'Finding songs for you';
+const searchIcon = '<svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
+const heartIcon = '<svg class="i" viewBox="0 0 24 24"><path d="M12 20.5s-7.5-4.6-7.5-10.2A4.3 4.3 0 0 1 12 7.6a4.3 4.3 0 0 1 7.5 2.7c0 5.6-7.5 10.2-7.5 10.2z"/></svg>';
+
+async function renderFeed(el) {
+  el.dataset.ready = '1';
+  if (state.me.spotify.demo) {
+    el.innerHTML = `<div class="page-head"><div><h1>Discover</h1></div></div>
+      <div class="panel empty">The feed plays real song previews, so it needs a real Spotify account. Disconnect demo data from the account menu, then connect Spotify.</div>`;
+    return;
+  }
+  feed.tracks = []; feed.active = -1; feed.ended = false; feed.loading = false;
+  el.innerHTML = `
+    <div class="feed-wrap">
+      <div class="fgenres" id="fgenres">
+        <div class="fnow"><span>Now playing</span><strong id="fnowName">${esc(feedLabel())}</strong></div>
+        <button class="fchip fartist-btn" id="fartistBtn" aria-haspopup="dialog" aria-expanded="false">${searchIcon}<span>Artist</span></button>
+        <button class="fchip fartist-btn" id="fkeepsBtn" aria-haspopup="dialog" aria-expanded="false">${heartIcon}<span>Keeps <b id="fkeepsN">${feed.keeps?.length || ''}</b></span></button>
+        <div class="fchips" id="fchips" role="tablist" aria-label="Genre"></div>
+      </div>
+      <div class="feed" id="feed" tabindex="-1" aria-label="Song feed"></div>
+      <div class="feed-help" aria-hidden="true"><kbd>↑</kbd><kbd>↓</kbd> move · <kbd>←</kbd><kbd>→</kbd> genre · <kbd>Space</kbd> pause · <kbd>K</kbd> keep</div>
+    </div>`;
+  if (feed.genres) renderFeedGenres();
+  $('#fartistBtn', el).addEventListener('click', (e) => { e.stopPropagation(); openArtistPicker(); });
+  $('#fkeepsBtn', el).addEventListener('click', (e) => { e.stopPropagation(); openKeeps(); });
+  // Songs you've kept before (so their hearts show, and the Keeps list is ready).
+  api('/api/keeps').then((k) => { setKeeps(k); }).catch(() => {});
+  $('#feed', el).innerHTML = `<div class="fcard fload">${loading(feedLoadingText())}</div>`;
+  // Whichever card the scroll has settled on is the one playing.
+  $('#feed', el).addEventListener('scroll', () => { clearTimeout(feed.settle); feed.settle = setTimeout(syncFeed, 120); }, { passive: true });
+  await loadFeed(true);
+}
+
+async function loadFeed(fresh = false) {
+  if (feed.loading || feed.ended) return;
+  feed.loading = true;
+  const req = ++feed.req;
+  const box = $('#feed');
+  const q = new URLSearchParams();
+  if (fresh) q.set('fresh', '1');
+  if (feed.artist) { q.set('artist', feed.artist.name); if (feed.artist.id) q.set('artistId', feed.artist.id); }
+  else if (feed.genre) q.set('genre', feed.genre);
+  const data = await api(`/api/feed?${q}`).catch((err) => { if (fresh) handleError(err); return null; });
+  if (req !== feed.req) return; // the genre changed while this was loading
+  feed.loading = false;
+  if (!box?.isConnected) return;
+  if (data?.genres) {
+    feed.genres = data.genres;
+    // A genre that's no longer one of yours falls back to everything.
+    if (!feed.artist && feed.genre && data.genre !== feed.genre) { feed.genre = ''; saveFeedGenre(''); }
+    if (data.yourArtists) feed.yourArtists = data.yourArtists;
+    // Deezer's spelling of the artist's name.
+    if (feed.artist && data.artist?.name) { feed.artist = { name: data.artist.name, id: data.artist.id || feed.artist.id || null }; saveFeedArtist(feed.artist); }
+    renderFeedGenres();
+  }
+  $('.fload', box)?.remove();
+  if (!data) {
+    if (fresh) box.innerHTML = '<div class="panel empty" style="margin:auto">Couldn\'t load the feed. Try again in a minute.</div>';
+    return;
+  }
+  const fresh_ = data.tracks.filter((t) => !state.dismissed.has(t.id));
+  if (!fresh_.length) {
+    feed.ended = true;
+    const where = feed.genre ? `in ${esc(capWords(feed.genre))} ` : '';
+    const msg = feed.artist
+      ? (feed.tracks.length ? `That's every ${esc(feed.artist.name)} song we have a preview for.` : `We couldn't find previews for ${esc(feed.artist.name)}. Try another artist.`)
+      : `You've scrolled past every new artist ${where}we could find for now. Try another genre, or start again for a fresh set.`;
+    box.insertAdjacentHTML('beforeend', `<div class="fcard fend"><div><h2>${feed.artist ? 'That\'s all of them' : 'That\'s everything for now'}</h2><p>${msg}</p><button class="btn dark" id="feedAgain">${feed.artist ? 'Back to my taste' : 'Start a fresh batch'}</button></div></div>`);
+    if (feed.artist) { $('#feedAgain', box).addEventListener('click', () => setFeedGenre('')); return; }
+    $('#feedAgain', box).addEventListener('click', () => renderFeed($('#view-feed')));
+    return;
+  }
+  const start = feed.tracks.length;
+  for (const t of fresh_) {
+    // The feed already knows each clip, so playing it needs no extra lookup.
+    preview.cache.set(`${t.artists[0] || ''}|${t.name}`, t.preview);
+    feed.tracks.push(t);
+  }
+  box.insertAdjacentHTML('beforeend', fresh_.map((t, j) => feedCard(t, start + j)).join(''));
+  $$('.fcard[data-i]', box).forEach((c) => { if (Number(c.dataset.i) >= start) wireFeedCard(c); });
+  if (feed.active < 0) syncFeed();
+}
+
+function renderFeedGenres() {
+  const box = $('#fchips');
+  if (!box) return;
+  const all = [{ name: '', label: 'All my taste' }, ...(feed.genres || []).map((g) => ({ name: g.name, label: capWords(g.name) }))];
+  const isOn = (g) => !feed.artist && g.name === feed.genre;
+  box.innerHTML = (feed.artist ? `<button class="fchip on" role="tab" aria-selected="true" data-clear-artist title="Back to genres">${esc(feed.artist.name)} <span aria-hidden="true">×</span></button>` : '')
+    + all.map((g) => `<button class="fchip ${isOn(g) ? 'on' : ''}" role="tab" aria-selected="${isOn(g)}" data-genre="${esc(g.name)}">${esc(g.label)}</button>`).join('');
+  $$('[data-genre]', box).forEach((b) => b.addEventListener('click', () => setFeedGenre(b.dataset.genre)));
+  $('[data-clear-artist]', box)?.addEventListener('click', () => setFeedGenre(feed.genre, true));
+  $('#fnowName').textContent = feedLabel();
+  const on = $('.fchip.on', box);
+  if (on) box.scrollTo({ left: on.offsetLeft - box.clientWidth / 2 + on.clientWidth / 2, behavior: reduceMotion ? 'auto' : 'smooth' });
+}
+
+/** Switch the feed to songs from one genre ('' = everything), starting from the top. */
+function setFeedGenre(name, force = false) {
+  if (!force && !feed.artist && name === feed.genre && feed.tracks.length) return;
+  feed.genre = name;
+  saveFeedGenre(name);
+  feed.artist = null;
+  saveFeedArtist(null);
+  restartFeed();
+}
+
+/** Switch the feed to songs by one artist (any artist, including ones you already play). */
+function setFeedArtist(a) {
+  feed.artist = { name: a.name, id: a.id || null };
+  saveFeedArtist(feed.artist);
+  restartFeed();
+}
+
+function restartFeed() {
+  stopPreview();
+  feed.tracks = []; feed.active = -1; feed.ended = false; feed.loading = false;
+  renderFeedGenres();
+  const box = $('#feed');
+  box.innerHTML = `<div class="fcard fload">${loading(feedLoadingText())}</div>`;
+  box.scrollTop = 0;
+  loadFeed();
+}
+
+/** The artist picker: your most played artists, or search for anyone. */
+function openArtistPicker() {
+  closeArtistPicker();
+  const btn = $('#fartistBtn');
+  const pop = document.createElement('div');
+  pop.className = 'fpick';
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', 'Play songs by an artist');
+  pop.innerHTML = `<input type="search" placeholder="Search any artist" aria-label="Search any artist" autocomplete="off" spellcheck="false">
+    <div class="fpick-h" id="fpickH">Your artists</div><div class="fpick-list" id="fpickList"></div>`;
+  $('#fgenres').appendChild(pop);
+  btn.setAttribute('aria-expanded', 'true');
+  const input = $('input', pop), list = $('#fpickList', pop), head = $('#fpickH', pop);
+  const show = (items, title) => {
+    head.textContent = title;
+    list.innerHTML = items.length
+      ? items.map((a, i) => `<button class="fpick-item" data-i="${i}"><span class="mini">${art(a.image, a.name, false)}</span><span>${esc(a.name)}</span></button>`).join('')
+      : '<div class="fpick-empty">No artists found.</div>';
+    $$('.fpick-item', list).forEach((b) => b.addEventListener('click', () => { closeArtistPicker(); setFeedArtist(items[Number(b.dataset.i)]); }));
+  };
+  show(feed.yourArtists || [], 'Your artists');
+  let timer = 0, seq = 0;
+  input.addEventListener('input', () => {
+    clearTimeout(timer);
+    const q = input.value.trim();
+    if (!q) { show(feed.yourArtists || [], 'Your artists'); return; }
+    timer = setTimeout(async () => {
+      const mine = ++seq;
+      const data = await api(`/api/feed/artists?q=${encodeURIComponent(q)}`).catch(() => null);
+      if (mine === seq && pop.isConnected) show(data?.artists || [], 'Artists');
+    }, 250);
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.stopPropagation(); closeArtistPicker(); btn.focus(); }
+    if (e.key === 'Enter') { e.preventDefault(); $('.fpick-item', list)?.click(); }
+  });
+  input.focus();
+  setTimeout(() => document.addEventListener('click', onOutside), 0);
+  function onOutside(e) { if (!pop.contains(e.target)) closeArtistPicker(); }
+  pop.close = () => { document.removeEventListener('click', onOutside); pop.remove(); btn.setAttribute('aria-expanded', 'false'); };
+}
+function closeArtistPicker() { $('.fpick')?.close(); }
+
+function stepFeedGenre(dir) {
+  const names = ['', ...(feed.genres || []).map((g) => g.name)];
+  const i = Math.max(0, names.indexOf(feed.genre));
+  setFeedGenre(names[(i + dir + names.length) % names.length]);
+}
+
+function syncFeed() {
+  const box = $('#feed');
+  if (!box) return;
+  const wait = (feed.lockUntil || 0) - Date.now();
+  if (wait > 0) { clearTimeout(feed.settle); feed.settle = setTimeout(syncFeed, wait + 50); return; }
+  let best = null, dist = Infinity;
+  for (const c of $$('.fcard[data-i]', box)) {
+    const d = Math.abs(c.offsetTop - box.offsetTop - box.scrollTop);
+    if (d < dist) { dist = d; best = c; }
+  }
+  if (best) activateFeedCard(Number(best.dataset.i));
+}
+
+function feedCard(t, i) {
+  const url = safeUrl(t.url);
+  const canAdd = state.me.spotify.playlists;
+  const kept = feed.kept.has(t.id);
+  return `<article class="fcard" data-i="${i}" style="--bg:url('${esc(safeUrl(t.image) || '')}')">
+    <div class="fbg" aria-hidden="true"></div>
+    <div class="fcover">
+      ${art(t.image, t.album || t.name)}
+      <button class="play fplay" data-play="${esc(t.id)}" data-artist="${esc(t.artists[0] || '')}" data-title="${esc(t.name)}" aria-label="Play or pause ${esc(t.name)}">${icon.play}</button>
+    </div>
+    <div class="finfo">
+      <div class="fkind">${t.genre && t.genre !== feed.genre && feed.genres?.some((g) => g.name === t.genre)
+        ? `<button class="fgenre" data-switch="${esc(t.genre)}" title="Play more ${esc(capWords(t.genre))}">${esc(capWords(t.genre))} ›</button>`
+        : t.genre ? `<span class="fgenre-txt">${esc(capWords(t.genre))}</span>` : ''}<span>${t.kind === 'artist' ? (t.saved ? 'In your liked songs' : 'New to you') : 'New artist for you'}</span></div>
+      <h2 class="ftitle">${esc(t.name)}</h2>
+      <div class="fby">${esc(t.artists.join(', '))}${t.year ? ` · ${t.year}` : ''}</div>
+      <p class="fwhy">${esc(t.reason || '')}</p>
+      <div class="fbar" aria-hidden="true"><i></i></div>
+      <div class="facts">
+        <button class="fbtn keep ${kept ? 'on' : ''}" data-keep="${esc(t.artists[0] || '')}" data-song="${esc(t.id)}" aria-pressed="${kept}" title="Keep this song (K): saves it for your Keeps playlist and gets you more like it">${heartIcon}<span>${kept ? 'Kept' : 'Keep'}</span></button>
+        ${t.kind === 'artist'
+          ? `<button class="fbtn" data-next title="Next song">${icon.x}<span>Skip</span></button>`
+          : `<button class="fbtn" data-skip="${esc(t.id)}" data-artist="${esc(t.artists[0] || '')}" title="Not for me">${icon.x}<span>Not for me</span></button>`}
+        ${canAdd ? `<button class="fbtn" data-feedadd data-artist="${esc(t.artists[0] || '')}" data-title="${esc(t.name)}" title="Add to a playlist">${icon.plus}<span>Add</span></button>` : ''}
+        ${url ? `<a class="fbtn" href="${esc(url)}" target="_blank" rel="noopener" title="Open in Spotify">${icon.out}<span>Spotify</span></a>` : ''}
+      </div>
+      <div class="player"></div>
+    </div>
+  </article>`;
+}
+
+function wireFeedCard(c) {
+  $('[data-switch]', c)?.addEventListener('click', (e) => setFeedGenre(e.currentTarget.dataset.switch));
+  // Feed songs come from Deezer; the Spotify version is looked up only when you add one.
+  const add = $('[data-feedadd]', c);
+  add?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    if (!add.dataset.uri) {
+      add.disabled = true;
+      const q = new URLSearchParams({ artist: add.dataset.artist, title: add.dataset.title });
+      const found = await api(`/api/feed/track?${q}`).catch((err) => { toast(err.message || "Couldn't find that song on Spotify."); return null; });
+      add.disabled = false;
+      if (!found?.uri) return;
+      add.dataset.uri = found.uri;
+    }
+    openAddMenu(add, add.dataset.uri, add.dataset.title);
+  });
+  const keepBtn = $('[data-keep]', c);
+  keepBtn.addEventListener('click', () => toggleKeep(keepBtn));
+  $('[data-next]', c)?.addEventListener('click', () => feedStep(1));
+  const skip = $('[data-skip]', c);
+  skip?.addEventListener('click', () => {
+    state.dismissed.add(skip.dataset.skip);
+    post('/api/feedback', { kind: 'artist', value: skip.dataset.artist, label: skip.dataset.artist }).catch(() => {});
+    toast(`Got it. No more ${skip.dataset.artist}.`);
+    c.classList.add('gone');
+    feedStep(1);
+  });
+}
+
+function toggleKeep(b) {
+  const artist = b.dataset.keep, id = b.dataset.song;
+  const t = feed.tracks.find((x) => x.id === id);
+  const on = !feed.kept.has(id);
+  markKept(id, on);
+  const song = { id, title: t?.name || '', image: t?.image || null };
+  if (on) feed.keeps = [{ id, title: song.title, artist, image: song.image, inPlaylist: false }, ...(feed.keeps || []).filter((k) => k.id !== id)];
+  else feed.keeps = (feed.keeps || []).filter((k) => k.id !== id);
+  updateKeepsCount();
+  post('/api/keep', { artist, on, song }).catch(() => {});
+  if (on) toast(`Kept. It's in your Keeps, and you'll get more like ${artist}.`);
+}
+
+function markKept(id, on) {
+  on ? feed.kept.add(id) : feed.kept.delete(id);
+  $$('[data-keep]').forEach((x) => {
+    if (x.dataset.song !== id) return;
+    x.classList.toggle('on', on);
+    x.setAttribute('aria-pressed', String(on));
+    $('span', x).textContent = on ? 'Kept' : 'Keep';
+  });
+}
+
+function setKeeps(k) {
+  feed.keeps = k.songs || [];
+  feed.keepsPlaylist = k.playlist || null;
+  feed.kept = new Set(feed.keeps.map((x) => x.id));
+  $$('[data-keep]').forEach((x) => markKept(x.dataset.song, feed.kept.has(x.dataset.song)));
+  updateKeepsCount();
+}
+
+function updateKeepsCount() {
+  const n = $('#fkeepsN');
+  if (n) n.textContent = feed.keeps?.length || '';
+}
+
+/** Your kept songs, with a button that saves them to a "Deep Cuts Keeps" playlist in Spotify. */
+function openKeeps() {
+  closeArtistPicker();
+  const btn = $('#fkeepsBtn');
+  const pop = document.createElement('div');
+  pop.className = 'fpick fkeeps';
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', 'Songs you kept');
+  $('#fgenres').appendChild(pop);
+  btn.setAttribute('aria-expanded', 'true');
+  const draw = () => {
+    const songs = feed.keeps || [];
+    const fresh = songs.filter((s) => !s.inPlaylist && !s.notOnSpotify).length;
+    const pl = feed.keepsPlaylist;
+    const canSave = state.me.spotify.playlists;
+    pop.innerHTML = `<div class="fpick-h">Songs you kept${songs.length ? ` · ${songs.length}` : ''}</div>
+      <div class="fpick-list">${songs.length ? songs.map((k) => `<div class="fkeep-row">
+          <span class="mini">${art(k.image, k.title, false)}</span>
+          <span class="fkeep-txt"><b>${esc(k.title)}</b><small>${esc(k.artist)}${k.inPlaylist ? ' · in playlist' : k.notOnSpotify ? " · not on Spotify" : ''}</small></span>
+          <button class="btn icon plain" data-unkeep="${esc(k.id)}" data-artist="${esc(k.artist)}" aria-label="Remove ${esc(k.title)} from Keeps" title="Remove">${icon.x}</button>
+        </div>`).join('') : '<div class="fpick-empty">Press Keep (or K) on a song you like and it shows up here.</div>'}</div>
+      ${songs.length && canSave ? `<div class="fkeep-foot">
+        <button class="btn dark" id="fkeepSave" ${fresh ? '' : 'disabled'}>${pl ? (fresh ? `Add ${fresh} to playlist` : 'All in your playlist') : 'Save as Spotify playlist'}</button>
+        ${pl ? `<a class="btn" href="${esc(pl.url)}" target="_blank" rel="noopener">Open</a>` : ''}
+      </div>` : ''}`;
+    $$('[data-unkeep]', pop).forEach((b) => b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = b.dataset.unkeep;
+      markKept(id, false);
+      feed.keeps = feed.keeps.filter((k) => k.id !== id);
+      updateKeepsCount();
+      post('/api/keep', { artist: b.dataset.artist, on: false, song: { id } }).catch(() => {});
+      draw();
+    }));
+    $('#fkeepSave', pop)?.addEventListener('click', async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      b.textContent = 'Saving…';
+      const res = await post('/api/keeps/playlist', {}).catch((err) => { handleError(err); return null; });
+      if (!res) { draw(); return; }
+      setKeeps(res);
+      toast(res.added
+        ? `Added ${res.added} song${res.added === 1 ? '' : 's'} to Deep Cuts Keeps.${res.missing ? ` ${res.missing} aren't on Spotify.` : ''}`
+        : "Couldn't find those songs on Spotify.");
+      if (pop.isConnected) draw();
+    });
+  };
+  draw();
+  setTimeout(() => document.addEventListener('click', onOutside), 0);
+  function onOutside(e) { if (!pop.contains(e.target)) closeArtistPicker(); }
+  const onKey = (e) => { if (e.key === 'Escape') { closeArtistPicker(); btn.focus(); } };
+  document.addEventListener('keydown', onKey);
+  pop.close = () => { document.removeEventListener('click', onOutside); document.removeEventListener('keydown', onKey); pop.remove(); btn.setAttribute('aria-expanded', 'false'); };
+}
+
+function activateFeedCard(i) {
+  if (state.view !== 'feed' || i === feed.active) return;
+  feed.active = i;
+  $$('.fcard.active').forEach((c) => c.classList.remove('active'));
+  const card = $(`.fcard[data-i="${i}"]`);
+  if (!card) return;
+  card.classList.add('active');
+  const btn = $('.fplay', card);
+  if (preview.btn !== btn) togglePreview(btn);
+  if (i >= feed.tracks.length - 4) loadFeed();
+}
+
+// Coming back to the tab picks up where you were.
+function resumeFeed() {
+  const card = $(`.fcard[data-i="${feed.active}"]`);
+  const btn = card && $('.fplay', card);
+  if (btn && preview.btn !== btn) togglePreview(btn);
+}
+
+function feedStep(dir) {
+  const box = $('#feed');
+  const cards = $$('.fcard[data-i]', box).filter((c) => !c.classList.contains('gone') || Number(c.dataset.i) === feed.active);
+  const pos = cards.findIndex((c) => Number(c.dataset.i) === feed.active);
+  const next = cards[Math.max(0, Math.min(cards.length - 1, pos + dir))];
+  if (!next) return;
+  // While we scroll there ourselves, don't let the passing songs take over.
+  feed.lockUntil = Date.now() + 1000;
+  next.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+  activateFeedCard(Number(next.dataset.i)); // start the next song now, not when the scroll finishes
+}
+
+// When a feed song's clip ends, move on to the next one.
+preview.audio.addEventListener('ended', () => {
+  if (state.view === 'feed' && feed.active >= 0) feedStep(1);
+});
+// The bar under the song shows how far the clip has played.
+preview.audio.addEventListener('timeupdate', () => {
+  const card = preview.btn?.closest('.fcard');
+  if (card) card.style.setProperty('--p', String(Math.min(1, preview.audio.currentTime / (preview.audio.duration || 30))));
+});
+
+addEventListener('keydown', (e) => {
+  if (state.view !== 'feed' || e.target?.closest?.('input, textarea, select, [contenteditable]') || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (document.querySelector('.cmd-scrim, .add-menu, .fpick, #drawerRoot .drawer:not(.out)')) return; // a dialog or menu is open
+  const card = $(`.fcard[data-i="${feed.active}"]`);
+  if (['ArrowDown', 'j', 'J'].includes(e.key)) { e.preventDefault(); feedStep(1); }
+  else if (['ArrowUp'].includes(e.key)) { e.preventDefault(); feedStep(-1); }
+  else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); stepFeedGenre(e.key === 'ArrowRight' ? 1 : -1); }
+  else if (e.key === ' ' && card) { e.preventDefault(); togglePreview($('.fplay', card)); }
+  else if ((e.key === 'k' || e.key === 'K') && card) { e.preventDefault(); toggleKeep($('[data-keep]', card)); }
+});
 
 // =========================================================
 // explore
@@ -1051,6 +1454,7 @@ async function openCommand() {
   const go = (v) => () => switchView(v);
   const pages = [
     { group: 'Go to', label: 'My listening', run: go('overview'), icon: '<svg class="i" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>' },
+    { group: 'Go to', label: 'Discover (scroll and listen)', run: go('feed'), icon: '<svg class="i" viewBox="0 0 24 24"><path d="M3 12h2M7 8v8M11 4v16M15 8v8M19 10.5v3"/></svg>' },
     { group: 'Go to', label: 'For you', run: go('discover'), icon: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg>' },
     { group: 'Go to', label: 'Playlists', run: () => { state.openPlaylist = null; delete $('#view-playlists').dataset.ready; switchView('playlists'); }, icon: icon.plus },
     { group: 'Go to', label: 'Explore genres', run: go('explore'), icon: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg>' },

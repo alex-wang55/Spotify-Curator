@@ -224,7 +224,7 @@ async function mapLimit(items, limit, fn) {
  *
  * Excludes every artist the user already listens to or has saved, and any they've hidden.
  */
-export async function similarCandidates(profile, { library = null, hidden = new Set(), taste = null } = {}) {
+export async function similarCandidates(profile, { library = null, hidden = new Set(), taste = null, onlySeeds = null, played = null } = {}) {
   const seedW = new Map();
   const addSeed = (name, w) => {
     const k = norm(name);
@@ -235,9 +235,16 @@ export async function similarCandidates(profile, { library = null, hidden = new 
   // What you're into *now* leads. All-time favourites you've drifted away from (say, a genre you
   // played a lot last year) barely count, so they don't flood the picks.
   // Last ~50 plays: the strongest signal of current taste.
+  // With saved listening history (weeks of plays, recent ones counting most) that replaces the
+  // last-50 list once it holds more than it does.
   const plays = new Map();
   for (const r of profile.recent || []) if (r.artist) plays.set(r.artist, (plays.get(r.artist) || 0) + 1);
-  const maxPlays = Math.max(1, ...plays.values());
+  const histPlays = (played || []).reduce((n, a) => n + a.plays, 0);
+  if (histPlays > (profile.recent?.length || 0)) {
+    plays.clear();
+    for (const a of played.slice(0, 40)) plays.set(a.name, a.weight);
+  }
+  const maxPlays = Math.max(1e-9, ...plays.values());
   for (const [name, n] of plays) addSeed(name, 0.6 + 0.9 * Math.sqrt(n / maxPlays));
   // Top artists: last 4 weeks most, last 6 months some, all-time only a touch...
   for (const [range, rw] of [['short', 1.5], ['medium', 1.0], ['long', 0.45]]) {
@@ -252,7 +259,9 @@ export async function similarCandidates(profile, { library = null, hidden = new 
     const vals = [...library.artistCounts.values()];
     const dated = vals.some((v) => v.fresh > 0);
     const by = dated ? (v) => v.fresh : (v) => v.count;
-    const most = vals.sort((a, b) => by(b) - by(a)).slice(0, 24).filter((v) => by(v) > (dated ? 0.3 : 0));
+    // A wide net (up to 80 artists, even ones liked a while back, lightly): more of your library
+    // voting on each candidate measured clearly better than just the top two dozen.
+    const most = vals.sort((a, b) => by(b) - by(a)).slice(0, 80).filter((v) => by(v) > (dated ? 0.1 : 0));
     const maxV = most.length ? by(most[0]) : 1;
     for (const v of most) addSeed(v.name, (dated ? 1 : 0.5) * (0.3 + 0.7 * Math.log(1 + by(v)) / Math.log(1 + maxV)));
   }
@@ -262,12 +271,24 @@ export async function similarCandidates(profile, { library = null, hidden = new 
     for (const name of taste.kept.slice(-15)) addSeed(name, 1.2);
     for (const [k, s] of seedW) s.w *= taste.seedAdjust.get(k) ?? 1;
   }
-  const seeds = [...seedW.values()].sort((a, b) => b.w - a.w).slice(0, library ? 40 : 16);
+  let seeds = [...seedW.values()].sort((a, b) => b.w - a.w).slice(0, library ? 80 : 16);
+  // Genre radio: only your artists in that genre seed the list (weighted as usual, with a floor so
+  // ones you play less still count), and back-links are checked against them alone.
+  let linkW = seedW;
+  if (onlySeeds?.length) {
+    linkW = new Map();
+    for (const name of onlySeeds) {
+      const k = norm(name);
+      if (k && !linkW.has(k)) linkW.set(k, { name: seedW.get(k)?.name || name, w: Math.max(0.4, seedW.get(k)?.w || 0) });
+    }
+    seeds = [...linkW.values()].sort((a, b) => b.w - a.w).slice(0, 40);
+  }
   requestMbids(seeds.map((x) => x.name)); // so ListenBrainz can join in (background, cached)
 
   const known = new Set([
     ...Object.values(profile.ranges).flatMap((r) => [...r.artists.map((a) => a.name), ...r.tracks.flatMap((t) => t.artists)]),
     ...profile.recent.map((r) => r.artist),
+    ...(played || []).map((a) => a.name),
   ].map(norm));
   for (const k of library?.artistNorms || []) known.add(k);
   for (const k of hidden) known.add(k);
@@ -285,6 +306,9 @@ export async function similarCandidates(profile, { library = null, hidden = new 
       cands.set(k, c);
     });
   });
+  // An artist several of your favourites point to is a safer bet than one only a single favourite
+  // lists (that's how one pop star in your mix used to pull in a run of unrelated pop stars).
+  for (const c of cands.values()) c.score *= 1 + 0.5 * Math.log(c.via.length);
   const ranked = [...cands.values()].sort((a, b) => b.score - a.score);
 
   // Two-way check on the strongest candidates: do *their* related artists include your favourites?
@@ -296,22 +320,20 @@ export async function similarCandidates(profile, { library = null, hidden = new 
   });
   head.forEach((c, i) => {
     // Weighted by how much you play each of those favourites now.
-    const links = (back[i] || []).map((r) => seedW.get(norm(r.name))).filter(Boolean);
+    const rel = back[i] || [];
+    const links = rel.map((r) => linkW.get(norm(r.name))).filter(Boolean);
+    // Any other artist you've saved or played in their list counts a little too.
+    const others = rel.filter((r) => { const k = norm(r.name); return !linkW.has(k) && known.has(k) && !hidden.has(k); }).length;
     c.backLinks = links.length;
     // Capped: big names sit in everyone's lists, so they collect back-links without being a closer match.
-    c.score *= Math.min(2.5, 1 + 0.25 * links.reduce((s, l) => s + Math.min(l.w, 1.5), 0));
+    c.score *= Math.min(4, 1 + 0.25 * (links.reduce((s, l) => s + Math.min(l.w, 1.5), 0) + others));
     // A one-way link (none of the people you play list them back) is weaker evidence.
-    if (!links.length) c.score *= 0.6;
+    if (!links.length && !others) c.score *= 0.6;
   });
-  // In a big library, a hugely famous artist you've never saved a single song by is most likely
-  // one you've heard and passed on (a small artist missing just means you haven't found them yet).
-  const libSize = library?.ids?.size || 0;
-  if (libSize >= 500) {
-    for (const c of ranked) {
-      if (c.fans > 1_000_000) c.score *= 0.35;
-      else if (c.fans > 400_000) c.score *= 0.7;
-    }
-  }
+  // Gently favour smaller artists: a huge star you've never saved a song by has probably been heard
+  // and passed on. (A smooth lean measured better than the old hard cut-offs, which buried big
+  // artists that fit your taste.) Unknown fan counts are treated as mid-sized.
+  for (const c of ranked) c.score /= Math.log10((c.fans || 50_000) + 10);
 
   return ranked
     .sort((a, b) => b.score - a.score)
@@ -353,6 +375,87 @@ export async function spotifyTrackFor(client, artistName, knownTrackIds, { deeze
 }
 
 export { mapLimit };
+
+/** This exact song on Spotify (same artist, same title), or null. One search. */
+export async function spotifyMatch(client, artistName, title) {
+  const key = norm(artistName), want = titleKey(title);
+  const res = await client.searchTracks(`track:"${String(title).replace(/"/g, '')}" artist:"${String(artistName).replace(/"/g, '')}"`, 0);
+  const items = (res?.tracks?.items || []).filter((t) => t && norm(t.artists?.[0]?.name || '') === key);
+  return items.find((t) => titleKey(t.name) === want) || items.find((t) => { const k = titleKey(t.name); return k.startsWith(want) || want.startsWith(k); }) || null;
+}
+
+/**
+ * A song for the Discover feed, straight from Deezer (no Spotify calls): one of the artist's most
+ * played songs that has a 30-second clip and that you haven't saved. `isHeard(title, artist)` says
+ * whether you have it. Returns null if Deezer has nothing suitable.
+ */
+export async function feedTrackFor(name, { deezerId = null, fans = 0, isHeard = () => false } = {}) {
+  const key = norm(name);
+  let id = deezerId;
+  if (!id) {
+    const found = await deezer(`/search/artist?q=${encodeURIComponent(name)}&limit=5`);
+    id = (found.data || []).find((a) => norm(a.name) === key)?.id;
+  }
+  if (!id) return null;
+  const top = await deezer(`/artist/${id}/top?limit=12`);
+  const fits = (top.data || []).filter((t) => t.preview && t.readable !== false && norm(t.artist?.name || '') === key
+    && !ALT.test(t.title || '') && !isHeard(t.title_short || t.title, t.artist.name));
+  // Skip the one or two biggest hits of very famous artists (you've likely heard them), then a little variety.
+  const from = fits.length > 3 ? (fans > 1_000_000 ? 2 : fans > 400_000 ? 1 : 0) : 0;
+  const choice = fits.slice(from, from + 3);
+  const t = choice[Math.floor(Math.random() * choice.length)];
+  if (!t) return null;
+  return toFeedTrack(t);
+}
+
+/** A Deezer track in the shape the feed uses. */
+function toFeedTrack(t) {
+  const title = t.title_short || t.title;
+  return {
+    id: `dz${t.id}`,
+    name: title,
+    artists: [t.artist.name],
+    album: t.album?.title || '',
+    image: t.album?.cover_xl || t.album?.cover_big || null,
+    url: `https://open.spotify.com/search/${encodeURIComponent(`${t.artist.name} ${title}`)}`,
+    preview: { url: t.preview, title: t.title, artist: t.artist.name, expiresAt: linkExpiry(t.preview) - 2 * 60_000 },
+  };
+}
+
+/** Artists matching a search, for the feed's artist picker: [{ id, name, image, fans }]. */
+export async function searchArtists(q) {
+  const found = await deezer(`/search/artist?q=${encodeURIComponent(q)}&limit=8`);
+  return (found.data || []).map((a) => ({ id: a.id, name: a.name, image: a.picture_medium || null, fans: a.nb_fan || 0 }));
+}
+
+/**
+ * Songs by one artist for the feed, most played first: up to 100 from Deezer, one version of each
+ * song (no remixes, live or sped-up versions), only ones with a clip. Songs `isHeard` says you
+ * already have go to the end, marked `saved`.
+ */
+export async function artistSongs(name, { deezerId = null, isHeard = () => false } = {}) {
+  let id = deezerId, display = name;
+  if (!id) {
+    const found = await deezer(`/search/artist?q=${encodeURIComponent(name)}&limit=5`);
+    const match = (found.data || []).find((a) => norm(a.name) === norm(name)) || found.data?.[0];
+    id = match?.id; display = match?.name || name;
+  }
+  if (!id) return { name: display, tracks: [] };
+  const top = await deezer(`/artist/${id}/top?limit=100`);
+  const seen = new Set();
+  const fresh = [], saved = [];
+  for (const t of top.data || []) {
+    if (!t.preview || t.readable === false || ALT.test(t.title || '')) continue;
+    const k = titleKey(t.title_short || t.title);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    if (t.artist?.id === Number(id)) display = t.artist.name;
+    const track = toFeedTrack(t);
+    if (isHeard(track.name, t.artist?.name || '')) saved.push({ ...track, saved: true });
+    else fresh.push(track);
+  }
+  return { name: display, id: Number(id), tracks: [...fresh, ...saved] };
+}
 
 // 30-second previews. Spotify stopped giving new apps preview clips; Deezer still does.
 // Deezer's clip links are signed and stop working after about 15 minutes, so a link is only reused

@@ -16,6 +16,8 @@ const library = await import('./library.js');
 const similar = await import('./similar.js');
 const taste = await import('./taste.js');
 const weekly = await import('./weekly.js');
+const history = await import('./history.js');
+const keeps = await import('./keeps.js');
 
 const app = express();
 app.set('trust proxy', 'loopback');
@@ -189,6 +191,7 @@ async function profileFor(userId, client, force = false) {
   const cached = db.prepare('SELECT json, fetched_at FROM profile_cache WHERE user_id = ?').get(userId);
   if (cached && !force && Date.now() - cached.fetched_at < PROFILE_TTL) return JSON.parse(cached.json);
   const profile = await engine.buildProfile(client, { genresFor: genreLookup.cached });
+  if (!client.isDemo) { try { history.recordPlays(userId, profile.recent); } catch (err) { console.error('history:', err.message); } }
   if (job) job.builtAt = job.done;
   if (profile.missingArtists.length) startGenreJob(userId, profile.missingArtists);
   db.prepare('INSERT OR REPLACE INTO profile_cache (user_id, json, fetched_at) VALUES (?, ?, ?)')
@@ -210,7 +213,7 @@ const requireSpotify = wrap(async (req, res, next) => {
 // ---------- Analysis & discovery ----------
 app.get('/api/profile', requireUser, requireSpotify, wrap(async (req, res) => {
   const profile = await profileFor(req.user.id, req.spotify, req.query.refresh === '1');
-  res.json({ ...engine.publicProfile(profile), enrich: enrichStatus(req.user.id) });
+  res.json({ ...engine.publicProfile(profile), enrich: enrichStatus(req.user.id), history: req.spotify.isDemo ? null : history.historyStats(req.user.id) });
 }));
 
 /** Picks for a user: shared by "For you" and the weekly playlist. Logs them so we can learn what you keep. */
@@ -223,12 +226,175 @@ async function picksFor(userId, client, { adventure = 40 } = {}) {
   }
   const hidden = library.hiddenFor(userId);
   const signals = client.isDemo ? null : taste.tasteSignals(userId, lib, hidden.artists);
-  const result = await engine.recommend(client, profile, { adventure, library: lib, hidden: hidden.artists, taste: signals });
+  const played = client.isDemo ? null : history.playedArtists(userId);
+  const result = await engine.recommend(client, profile, { adventure, library: lib, hidden: hidden.artists, taste: signals, played });
   if (!client.isDemo) {
     try { taste.logPicks(userId, result.tracks); } catch (err) { console.error('rec log:', err.message); }
   }
   return { ...result, learned: signals ? { kept: signals.kept.length, skipped: signals.skipped.length } : null };
 }
+
+// ---------- Discover feed: songs one at a time, each with a playable preview ----------
+// Each listening session keeps its own ranked list of artists you don't know yet and walks down
+// it, so the feed doesn't run dry after a couple of batches. Songs come from Deezer (which has the
+// clips), so scrolling costs no Spotify calls; a song is looked up on Spotify only when you add it.
+const feedSessions = new Map(); // userId -> { at, seen: Set, lists: Map(genre -> { cands, played, more, widened }), lib, stale }
+const FEED_SESSION = 3 * 3_600_000;
+const FEED_BATCH = 10;
+
+/** Your artists' genres (from your top artists), by normalized artist name. */
+function artistGenreMap(profile) {
+  const map = new Map();
+  for (const r of Object.values(profile.ranges)) {
+    for (const a of r.artists) if (a.genres?.length && !map.has(similar.norm(a.name))) map.set(similar.norm(a.name), { name: a.name, genres: a.genres });
+  }
+  return map;
+}
+
+/** Genres to tune the feed to: your biggest ones that have at least two of your artists in them. */
+function feedGenres(profile) {
+  const byArtist = [...artistGenreMap(profile).values()];
+  return profile.genres
+    .map((g) => ({ name: g.name, share: g.share, artists: byArtist.filter((a) => a.genres.includes(g.name)).map((a) => a.name) }))
+    .filter((g) => g.artists.length >= 2)
+    .slice(0, 16);
+}
+
+/** The genre a new artist most likely fits: the most common one among your artists that led to it. */
+function guessGenre(via, genreOf) {
+  const tally = new Map();
+  via.forEach((name, i) => {
+    for (const [j, g] of (genreOf.get(similar.norm(name))?.genres || []).entries()) tally.set(g, (tally.get(g) || 0) + (1 / (1 + i)) * (1 / (1 + j)));
+  });
+  return [...tally].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+}
+
+app.get('/api/feed', requireUser, requireSpotify, wrap(async (req, res) => {
+  if (req.spotify.isDemo) return res.status(409).json({ error: 'The feed needs a real Spotify account (demo songs have no previews).', demo: true });
+  const userId = req.user.id;
+  const client = req.spotify;
+  let s = feedSessions.get(userId);
+  if (!s || req.query.fresh === '1' || Date.now() - s.at > FEED_SESSION) s = { at: Date.now(), seen: new Set(), lists: new Map(), stale: false };
+  s.at = Date.now();
+  feedSessions.set(userId, s);
+  // A Keep rebuilds the lists, so what you keep steers the rest of the feed straight away.
+  if (s.stale) { s.lists.clear(); s.stale = false; }
+
+  const profile = await profileFor(userId, client);
+  const genres = feedGenres(profile);
+  // Quick picks for the artist picker: who you play most lately.
+  const yourArtists = [...new Map([...profile.ranges.short.artists, ...profile.ranges.medium.artists]
+    .map((a) => [similar.norm(a.name), { name: a.name, image: a.image || null }])).values()].slice(0, 12);
+
+  // Artist mode: that artist's songs, most played first (new to you first, then ones you've saved).
+  const artistName = String(req.query.artist || '').trim().slice(0, 200);
+  if (artistName) {
+    if (s.lib === undefined) {
+      s.lib = client.scopes?.has('user-library-read')
+        ? await library.libraryFor(userId, client, profile).catch((err) => { console.error('library:', err.message); return null; })
+        : null;
+    }
+    s.artists ||= new Map();
+    const akey = similar.norm(artistName);
+    let list = s.artists.get(akey);
+    if (!list) {
+      const isHeard = (title, artist) => !!s.lib?.keys?.has(library.trackKey(title, artist));
+      const id = Number(req.query.artistId) || null;
+      list = { ...(await similar.artistSongs(artistName, { deezerId: id, isHeard })), pos: 0 };
+      s.artists.set(akey, list);
+    }
+    const start = list.pos;
+    const batch = list.tracks.slice(start, start + FEED_BATCH);
+    list.pos += batch.length;
+    const tracks = batch.map((t, i) => ({
+      ...t, kind: 'artist',
+      reason: t.saved ? 'Already in your liked songs' : `Their #${start + i + 1} most played song that you haven't saved`,
+    }));
+    return res.json({ tracks, genre: '', genres: genres.map((g) => ({ name: g.name, share: g.share })), artist: { name: list.name, id: list.id || null }, yourArtists });
+  }
+
+  const wanted = String(req.query.genre || '');
+  const genre = genres.find((g) => g.name === wanted) || null;
+  const key = genre?.name || '';
+
+  const hidden = library.hiddenFor(userId).artists;
+  const unseen = (list) => list.filter((c) => { const k = similar.norm(c.name); return !s.seen.has(k) && !hidden.has(k); });
+  // Running low: widen out from the artists this list has already played (up to a few times).
+  const list = s.lists.get(key);
+  if (list && unseen(list.cands).length < FEED_BATCH * 2 && list.widened < 4) {
+    list.widened++;
+    list.more = [...new Set([...list.more, ...list.played.slice(-25)])];
+    list.cands = null;
+  }
+  if (!list?.cands) {
+    if (s.lib === undefined) {
+      s.lib = client.scopes?.has('user-library-read')
+        ? await library.libraryFor(userId, client, profile).catch((err) => { console.error('library:', err.message); return null; })
+        : null;
+    }
+    const hidden = library.hiddenFor(userId).artists;
+    const signals = taste.tasteSignals(userId, s.lib, hidden);
+    const entry = list || { widened: 0, more: [], played: [] };
+    // "All" with extra seeds still needs your whole taste in the mix, so it gets your top artists too.
+    const base = genre?.artists || (entry.more.length ? [...artistGenreMap(profile).values()].map((a) => a.name) : null);
+    const seeds = base ? [...base, ...entry.more] : null;
+    entry.cands = await similar.similarCandidates(profile, { library: s.lib, hidden, taste: signals, onlySeeds: seeds, played: history.playedArtists(userId) });
+    s.lists.set(key, entry);
+  }
+  const entry = s.lists.get(key);
+  const cands = entry.cands;
+  const genreOf = artistGenreMap(profile);
+
+  const isHeard = (title, artist) => !!s.lib?.keys?.has(library.trackKey(title, artist));
+  const tracks = [];
+  // Mostly the best matches left, with a little variety; a few rounds in case some have no clips.
+  for (let round = 0; round < 3 && tracks.length < FEED_BATCH; round++) {
+    const left = unseen(cands);
+    if (!left.length) break;
+    const want = FEED_BATCH - tracks.length + 2;
+    const pick = engine.weightedSample(left.slice(0, want * 3), want, (c) => c.score);
+    pick.sort((a, b) => b.score - a.score);
+    for (const c of pick) s.seen.add(similar.norm(c.name));
+    const found = await similar.mapLimit(pick, 4, (c) => similar.feedTrackFor(c.name, { deezerId: c.id, fans: c.fans, isHeard }));
+    found.forEach((t, i) => {
+      if (!t || tracks.length >= FEED_BATCH) return;
+      const via = pick[i].via;
+      entry.played.push(pick[i].name);
+      tracks.push({ ...t, kind: 'similar', genre: key || guessGenre(via, genreOf), via: via.slice(0, 3), reason: engine.similarReason(via) });
+    });
+  }
+  if (tracks.length) { try { taste.logPicks(userId, tracks); } catch (err) { console.error('rec log:', err.message); } }
+  res.json({ tracks, genre: key, genres: genres.map((g) => ({ name: g.name, share: g.share })), yourArtists });
+}));
+
+// Artist picker for the feed.
+app.get('/api/feed/artists', requireUser, wrap(async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 100);
+  if (!q) return res.json({ artists: [] });
+  res.json({ artists: await similar.searchArtists(q) });
+}));
+
+// The Spotify version of a feed song, looked up only when you add it to a playlist.
+app.get('/api/feed/track', requireUser, requireSpotify, wrap(async (req, res) => {
+  const artist = String(req.query.artist || '').slice(0, 200), title = String(req.query.title || '').slice(0, 300);
+  if (!artist || !title) return res.status(400).json({ error: 'Which song?' });
+  const t = await similar.spotifyMatch(req.spotify, artist, title);
+  if (!t) return res.status(404).json({ error: "Couldn't find that song on Spotify." });
+  res.json({ uri: t.uri, url: t.external_urls?.spotify || null });
+}));
+
+// Heart on a pick: "more like this", counted straight away.
+app.post('/api/keep', requireUser, (req, res) => {
+  const name = String(req.body.artist || '').trim().slice(0, 200);
+  if (!name) return res.status(400).json({ error: 'Which artist?' });
+  const on = req.body.on !== false;
+  // With a song: keep that song (and its artist). Without: just the artist.
+  if (req.body.song?.id) keeps.keepSong(req.user.id, { ...req.body.song, artist: name }, on);
+  else taste.keepArtist(req.user.id, name, on);
+  const s = feedSessions.get(req.user.id);
+  if (s) s.stale = true;
+  res.json({ ok: true });
+});
 
 app.get('/api/recommendations', requireUser, requireSpotify, wrap(async (req, res) => {
   const adventure = Math.max(0, Math.min(100, Number(req.query.adventure ?? 40)));
@@ -281,6 +447,12 @@ const requirePlaylistAccess = (req, res, next) => {
 const playlistApi = [requireUser, requireSpotify, requirePlaylistAccess];
 
 const PLAYLIST_ID = /^[A-Za-z0-9]{10,40}$/;
+
+// Songs you kept in Discover, and saving them to a "Deep Cuts Keeps" playlist.
+app.get('/api/keeps', requireUser, (req, res) => res.json(keeps.keepsFor(req.user.id)));
+app.post('/api/keeps/playlist', ...playlistApi, wrap(async (req, res) => {
+  res.json({ ...(await keeps.saveKeepsPlaylist(req.user.id, req.spotify)), ...keeps.keepsFor(req.user.id) });
+}));
 const TRACK_URI = /^spotify:track:[A-Za-z0-9]{22}$/;
 const validUris = (list) => Array.isArray(list) && list.length > 0 && list.length <= 100 && list.every((u) => typeof u === 'string' && TRACK_URI.test(u));
 function playlistId(req, res) {
@@ -452,7 +624,8 @@ app.use((err, _req, res, _next) => {
 const server = app.listen(Number(process.env.PORT), '127.0.0.1', () => {
   console.log(`Deep Cuts running at ${process.env.APP_URL}`);
   if (!spotify.isConfigured()) console.log('Spotify keys not set: only demo mode is available. See README.md.');
-  // Weekly playlists refresh in the background while the server runs.
+  // Your recent plays are saved hourly, and weekly playlists refresh, in the background while the server runs.
+  history.initHistory({ clientFor });
   weekly.initWeekly({
     clientFor,
     picksFor: async (userId, client) => (await picksFor(userId, client)).tracks,

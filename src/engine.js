@@ -342,14 +342,14 @@ function countKinds(tracks) {
   return mix;
 }
 
-function similarReason(via) {
+export function similarReason(via) {
   if (via.length === 1) return `Because you listen to ${via[0]}`;
   if (via.length === 2) return `Because you like ${via[0]} and ${via[1]}`;
   return `Fans of ${via[0]}, ${via[1]} and ${via.length - 2} more of your artists listen to them`;
 }
 
 // Weighted random sample without replacement.
-function weightedSample(items, n, weightOf) {
+export function weightedSample(items, n, weightOf) {
   const pool = items.slice();
   const out = [];
   while (out.length < n && pool.length) {
@@ -367,14 +367,14 @@ function weightedSample(items, n, weightOf) {
  * (via Deezer's related-artists data); the adventure dial trades those for deeper cuts,
  * neighbouring genres and wildcards. Demo accounts use genre search only.
  */
-export async function recommend(client, profile, { adventure = 40, library = null, hidden = new Set(), taste = null } = {}) {
+export async function recommend(client, profile, { adventure = 40, library = null, hidden = new Set(), taste = null, played = null } = {}) {
   const a = adventure;
   const TOTAL = 24;
   const avoidNames = new Set([...(library?.artistNorms || []), ...hidden]);
   if (client.isDemo) return recommendByGenre(client, profile, { adventure: a });
 
   let cands = [];
-  try { cands = await similarCandidates(profile, { library, hidden, taste }); } catch (err) { console.error('similar artists:', err.message); }
+  try { cands = await similarCandidates(profile, { library, hidden, taste, played }); } catch (err) { console.error('similar artists:', err.message); }
   if (cands.length < 8) return recommendByGenre(client, profile, { adventure: a, avoidNames });
 
   // How many slots go to similar artists: all of them up to the middle of the dial, ~40% at the far end.
