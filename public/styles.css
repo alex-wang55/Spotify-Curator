@@ -747,6 +747,6 @@ kbd {
 }
 .btn.icon[data-play] { border-radius: 50%; }
 .btn.icon[data-play].on { color: var(--text); background: var(--surface-2, rgba(0,0,0,.05)); }
-[data-play].loading .i { animation: pv-pulse .8s ease-in-out infinite alternate; }
+[data-play].pv-wait .i { animation: pv-pulse .8s ease-in-out infinite alternate; }
 @keyframes pv-pulse { from { opacity: .35; } to { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { [data-play].loading .i { animation: none; } }
+@media (prefers-reduced-motion: reduce) { [data-play].pv-wait .i { animation: none; } }

@@ -349,25 +349,52 @@ export async function spotifyTrackFor(client, artistName, knownTrackIds, { deeze
 export { mapLimit };
 
 // 30-second previews. Spotify stopped giving new apps preview clips; Deezer still does.
-// Deezer's clip links are signed and expire, so they're only kept in memory for a few hours.
-const previews = new Map(); // "artist|title" -> { at, value }
-const PREVIEW_TTL = 3 * 3_600_000;
+// Deezer's clip links are signed and stop working after about 15 minutes, so a link is only reused
+// until shortly before it expires. "No clip" answers are remembered for a few hours.
+const previews = new Map(); // "artist|title" -> { until, value }
+const NO_CLIP_TTL = 3 * 3_600_000;
 
-/** A playable 30-second clip for this song, or null if Deezer doesn't have it. */
-export async function previewFor(artist, title) {
+/** When a signed Deezer clip link stops working (ms), from its "exp=" stamp; ~15 min if unknown. */
+function linkExpiry(url) {
+  const m = /exp=(\d{9,})/.exec(decodeURIComponent(url || ''));
+  return m ? Number(m[1]) * 1000 : Date.now() + 15 * 60_000;
+}
+
+/** Pick the best match for this song from Deezer search results: same artist, original version. */
+function bestClip(items, a, want) {
+  const mine = items.filter((t) => t.preview && norm(t.artist?.name || '') === a);
+  const orig = (t) => !ALT.test(t.title || '') || ALT.test(want);
+  const sameTitle = (t) => titleKey(t.title_short || t.title) === want;
+  const close = (t) => {
+    const k = titleKey(t.title_short || t.title);
+    return k && (k.startsWith(want) || want.startsWith(k));
+  };
+  return mine.find((t) => sameTitle(t) && orig(t)) || mine.find((t) => close(t) && orig(t))
+    || mine.find(sameTitle) || mine.find(close) || null;
+}
+
+/**
+ * A playable 30-second clip for this song, or null if Deezer doesn't have it.
+ * `fresh` skips the saved link (used when the browser reports a link that no longer plays).
+ */
+export async function previewFor(artist, title, { fresh = false } = {}) {
   const a = norm(artist || ''), want = titleKey(title || '');
   if (!a || !want) return null;
   const key = `${a}|${want}`;
   const hit = previews.get(key);
-  if (hit && Date.now() - hit.at < PREVIEW_TTL) return hit.value;
-  const q = `artist:"${String(artist).replace(/"/g, '')}" track:"${String(title).replace(/\s*[([（【].*$/, '').replace(/"/g, '')}"`;
-  const res = await deezer(`/search?q=${encodeURIComponent(q)}&limit=10`);
-  const items = (res.data || []).filter((t) => t.preview && norm(t.artist?.name || '') === a);
-  const best = items.find((t) => titleKey(t.title_short || t.title) === want)
-    || items.find((t) => titleKey(t.title).startsWith(want) || want.startsWith(titleKey(t.title_short || t.title)))
-    || null;
+  if (hit && !fresh && Date.now() < hit.until) return hit.value;
+
+  const artistQ = String(artist).replace(/"/g, '');
+  const titleQ = String(title).replace(/\s*[([（【].*$/, '').replace(/\s+-\s+.*$/, '').replace(/"/g, '');
+  // Exact field search first, then a looser plain-text search (catches odd spellings and features).
+  let best = bestClip((await deezer(`/search?q=${encodeURIComponent(`artist:"${artistQ}" track:"${titleQ}"`)}&limit=15`)).data || [], a, want);
+  if (!best) best = bestClip((await deezer(`/search?q=${encodeURIComponent(`${artistQ} ${titleQ}`)}&limit=25`)).data || [], a, want);
+
   const value = best ? { url: best.preview, title: best.title, artist: best.artist.name } : null;
+  // Reuse a link until a couple of minutes before it expires; remember "no clip" for longer.
+  const until = value ? linkExpiry(value.url) - 2 * 60_000 : Date.now() + NO_CLIP_TTL;
   if (previews.size > 5000) previews.clear();
-  previews.set(key, { at: Date.now(), value });
+  previews.set(key, { until, value });
+  if (value) value.expiresAt = until;
   return value;
 }

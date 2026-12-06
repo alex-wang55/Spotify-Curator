@@ -540,7 +540,7 @@ function playBtnState(b, on) {
     b.innerHTML = b.dataset.idle;
   }
   b.classList.toggle('on', on);
-  b.classList.remove('loading');
+  b.classList.remove('pv-wait');
   b.style.removeProperty('--p');
   b.setAttribute('aria-pressed', String(on));
 }
@@ -553,29 +553,49 @@ function stopPreview() {
   preview.embedBox = null;
 }
 
+// Clip links from Deezer stop working after ~15 minutes, so a saved one is only reused until
+// the server says it expires; `fresh` asks the server for a brand-new link.
+async function clipFor(b, fresh = false) {
+  const key = `${b.dataset.artist}|${b.dataset.title}`;
+  const saved = preview.cache.get(key);
+  if (!fresh && saved !== undefined && (!saved || Date.now() < saved.expiresAt)) return saved;
+  const q = new URLSearchParams({ artist: b.dataset.artist || '', title: b.dataset.title || '' });
+  if (fresh) q.set('fresh', '1');
+  const clip = (await api(`/api/preview?${q}`).catch(() => null))?.preview || null;
+  if (clip && !clip.expiresAt) clip.expiresAt = Date.now() + 10 * 60_000;
+  preview.cache.set(key, clip);
+  return clip;
+}
+
+function playClip(url) {
+  preview.audio.src = url;
+  return preview.audio.play();
+}
+
 async function togglePreview(b) {
   if (preview.btn === b) return stopPreview();
   stopPreview();
   preview.btn = b;
   playBtnState(b, true);
-  b.classList.add('loading');
-  const key = `${b.dataset.artist}|${b.dataset.title}`;
-  let clip = preview.cache.get(key);
-  if (clip === undefined) {
-    const q = new URLSearchParams({ artist: b.dataset.artist || '', title: b.dataset.title || '' });
-    clip = (await api(`/api/preview?${q}`).catch(() => null))?.preview || null;
-    preview.cache.set(key, clip);
-  }
+  b.classList.add('pv-wait');
+  let clip = await clipFor(b);
   if (preview.btn !== b) return; // another song was started meanwhile
-  b.classList.remove('loading');
   if (!clip) {
+    b.classList.remove('pv-wait');
     const box = b.closest('.rec, .rv, .trk-wrap')?.querySelector('.player');
     if (box && b.dataset.play) { box.innerHTML = embed(b.dataset.play); preview.embedBox = box; }
     else { stopPreview(); toast('No preview for this one.'); }
     return;
   }
-  preview.audio.src = clip.url;
-  preview.audio.play().catch(() => { stopPreview(); toast("Couldn't play the preview."); });
+  try {
+    await playClip(clip.url);
+  } catch {
+    // The link may have just expired: get a fresh one and try once more.
+    clip = await clipFor(b, true);
+    if (preview.btn !== b) return;
+    try { if (!clip) throw new Error('none'); await playClip(clip.url); } catch { stopPreview(); toast("Couldn't play the preview."); return; }
+  }
+  if (preview.btn === b) b.classList.remove('pv-wait');
 }
 
 preview.audio.addEventListener('timeupdate', () => {

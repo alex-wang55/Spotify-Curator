@@ -241,8 +241,8 @@ app.get('/api/preview', requireUser, wrap(async (req, res) => {
   const title = String(req.query.title || '').slice(0, 300);
   if (!artist || !title) return res.status(400).json({ error: 'Need an artist and a title.' });
   let preview = null;
-  try { preview = await similar.previewFor(artist, title); } catch (err) { console.error('preview:', err.message); }
-  res.set('Cache-Control', 'private, max-age=3600').json({ preview });
+  try { preview = await similar.previewFor(artist, title, { fresh: req.query.fresh === '1' }); } catch (err) { console.error('preview:', err.message); }
+  res.set('Cache-Control', 'no-store').json({ preview }); // clip links expire after ~15 min
 }));
 
 app.get('/api/genres', requireUser, requireSpotify, wrap(async (req, res) => {
