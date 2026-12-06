@@ -13,6 +13,7 @@ const { createDemoClient } = await import('./demo.js');
 const engine = await import('./engine.js');
 const genreLookup = await import('./genres.js');
 const library = await import('./library.js');
+const similar = await import('./similar.js');
 
 const app = express();
 app.set('trust proxy', 'loopback');
@@ -233,6 +234,16 @@ app.post('/api/feedback', requireUser, (req, res) => {
 app.post('/api/feedback/reset', requireUser, (req, res) => {
   res.json({ cleared: library.clearHidden(req.user.id) });
 });
+
+// 30-second preview clip for a song (from Deezer), or { preview: null } if there isn't one.
+app.get('/api/preview', requireUser, wrap(async (req, res) => {
+  const artist = String(req.query.artist || '').slice(0, 200);
+  const title = String(req.query.title || '').slice(0, 300);
+  if (!artist || !title) return res.status(400).json({ error: 'Need an artist and a title.' });
+  let preview = null;
+  try { preview = await similar.previewFor(artist, title); } catch (err) { console.error('preview:', err.message); }
+  res.set('Cache-Control', 'private, max-age=3600').json({ preview });
+}));
 
 app.get('/api/genres', requireUser, requireSpotify, wrap(async (req, res) => {
   const profile = await profileFor(req.user.id, req.spotify);

@@ -507,7 +507,7 @@ function recCard(t) {
       ${art(t.image, t.album || t.name)}
       <button class="x" data-dismiss="${esc(t.id)}" data-artist="${esc(t.artists[0] || '')}" data-title="${esc(t.name)}" aria-label="Not for me" title="Not for me">${icon.x}</button>
       ${canAdd ? `<button class="add" data-add="${esc(t.uri)}" data-title="${esc(t.name)}" aria-label="Add ${esc(t.name)} to a playlist" title="Add to playlist">${icon.plus}</button>` : ''}
-      ${!t.demo && t.id ? `<button class="play" data-play="${esc(t.id)}" aria-label="Preview ${esc(t.name)}">${icon.play}</button>` : ''}
+      ${!t.demo && t.id ? `<button class="play" data-play="${esc(t.id)}" data-artist="${esc(t.artists[0] || '')}" data-title="${esc(t.name)}" aria-label="Preview ${esc(t.name)}">${icon.play}</button>` : ''}
     </div>
     <div class="meta">
       <div class="title" title="${esc(t.name)}">${esc(t.name)}</div>
@@ -524,14 +524,74 @@ function embed(id) {
   return `<iframe src="https://open.spotify.com/embed/track/${encodeURIComponent(id)}?theme=0" allow="autoplay; clipboard-write; encrypted-media; picture-in-picture" loading="lazy" title="Spotify player"></iframe>`;
 }
 
+// ---------------------------------------------------------
+// previews: one 30-second clip at a time (from Deezer), with a progress ring on the button.
+// If there's no clip, fall back to Spotify's own player under the song.
+// ---------------------------------------------------------
+const preview = { audio: new Audio(), btn: null, embedBox: null, cache: new Map() };
+preview.audio.preload = 'none';
+preview.audio.volume = 0.85;
+
+function playBtnState(b, on) {
+  if (on) {
+    b.dataset.idle = b.dataset.idle || b.innerHTML;
+    b.innerHTML = b.classList.contains('play') ? icon.stop : icon.stop.replace('class="i"', 'class="i" style="fill:currentColor;stroke:none"');
+  } else if (b.dataset.idle) {
+    b.innerHTML = b.dataset.idle;
+  }
+  b.classList.toggle('on', on);
+  b.classList.remove('loading');
+  b.style.removeProperty('--p');
+  b.setAttribute('aria-pressed', String(on));
+}
+
+function stopPreview() {
+  preview.audio.pause();
+  if (preview.btn) playBtnState(preview.btn, false);
+  if (preview.embedBox) preview.embedBox.innerHTML = '';
+  preview.btn = null;
+  preview.embedBox = null;
+}
+
+async function togglePreview(b) {
+  if (preview.btn === b) return stopPreview();
+  stopPreview();
+  preview.btn = b;
+  playBtnState(b, true);
+  b.classList.add('loading');
+  const key = `${b.dataset.artist}|${b.dataset.title}`;
+  let clip = preview.cache.get(key);
+  if (clip === undefined) {
+    const q = new URLSearchParams({ artist: b.dataset.artist || '', title: b.dataset.title || '' });
+    clip = (await api(`/api/preview?${q}`).catch(() => null))?.preview || null;
+    preview.cache.set(key, clip);
+  }
+  if (preview.btn !== b) return; // another song was started meanwhile
+  b.classList.remove('loading');
+  if (!clip) {
+    const box = b.closest('.rec, .rv, .trk-wrap')?.querySelector('.player');
+    if (box && b.dataset.play) { box.innerHTML = embed(b.dataset.play); preview.embedBox = box; }
+    else { stopPreview(); toast('No preview for this one.'); }
+    return;
+  }
+  preview.audio.src = clip.url;
+  preview.audio.play().catch(() => { stopPreview(); toast("Couldn't play the preview."); });
+}
+
+preview.audio.addEventListener('timeupdate', () => {
+  const b = preview.btn;
+  if (!b) return;
+  if (!b.isConnected) return stopPreview(); // its card was removed or the view changed
+  const d = preview.audio.duration || 30;
+  b.style.setProperty('--p', String(Math.min(1, preview.audio.currentTime / d)));
+});
+preview.audio.addEventListener('ended', stopPreview);
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-play]');
+  if (b) { e.preventDefault(); togglePreview(b); }
+});
+
 function wireRecs(root) {
-  $$('[data-play]', root).forEach((b) => b.addEventListener('click', () => {
-    const player = b.closest('.rec').querySelector('.player');
-    const on = !player.innerHTML;
-    player.innerHTML = on ? embed(b.dataset.play) : '';
-    b.innerHTML = on ? icon.stop : icon.play;
-    b.classList.toggle('on', on);
-  }));
   $$('[data-dismiss]', root).forEach((b) => b.addEventListener('click', () => {
     state.dismissed.add(b.dataset.dismiss);
     const card = b.closest('.rec');
@@ -654,7 +714,7 @@ async function openGenre(name) {
             <span style="min-width:0"><div class="t">${esc(t.name)}</div><div class="a">${esc(t.artists.join(', '))}${t.year ? ` · ${t.year}` : ''}</div></span>
             <span class="acts">
               ${state.me.spotify.playlists && t.uri ? `<button class="btn icon plain" data-add="${esc(t.uri)}" data-title="${esc(t.name)}" aria-label="Add to a playlist" title="Add to playlist">${icon.plus}</button>` : ''}
-              ${!t.demo ? `<button class="btn icon plain" data-play="${esc(t.id)}" aria-label="Preview">${icon.play.replace('class="i"', 'class="i" style="fill:currentColor;stroke:none"')}</button>` : ''}
+              ${!t.demo ? `<button class="btn icon plain" data-play="${esc(t.id)}" data-artist="${esc(t.artists[0] || '')}" data-title="${esc(t.name)}" aria-label="Preview ${esc(t.name)}">${icon.play.replace('class="i"', 'class="i" style="fill:currentColor;stroke:none"')}</button>` : ''}
               ${safeUrl(t.url) ? `<a class="btn icon plain" href="${esc(t.url)}" target="_blank" rel="noopener" aria-label="Open in Spotify">${icon.out}</a>` : ''}
             </span>
           </div>
@@ -666,11 +726,6 @@ async function openGenre(name) {
 
   $('.close', drawer).addEventListener('click', close);
   wireAddButtons(drawer);
-  $$('[data-play]', drawer).forEach((b) => b.addEventListener('click', () => {
-    const player = b.closest('.rv').querySelector('.player');
-    const on = !player.innerHTML;
-    player.innerHTML = on ? embed(b.dataset.play) : '';
-  }));
   $$('[data-genre]', drawer).forEach((b) => b.addEventListener('click', () => { drawer.scrollTo({ top: 0 }); openGenre(b.dataset.genre); }));
   reveal(drawer);
 }
@@ -824,17 +879,13 @@ async function openPlaylist(id) {
         <span class="art">${art(t.image, t.album || t.name, false)}</span>
         <span style="min-width:0"><div class="t">${esc(t.name)}</div><div class="a">${esc(t.artists.join(', '))} · <span class="t3">${esc(t.reason)}</span></div></span>
         <span class="acts">
-          <button class="btn icon plain" data-play="${esc(t.id)}" aria-label="Preview">${icon.play.replace('class="i"', 'class="i" style="fill:currentColor;stroke:none"')}</button>
+          <button class="btn icon plain" data-play="${esc(t.id)}" data-artist="${esc(t.artists[0] || '')}" data-title="${esc(t.name)}" aria-label="Preview ${esc(t.name)}">${icon.play.replace('class="i"', 'class="i" style="fill:currentColor;stroke:none"')}</button>
           ${p.mine ? `<button class="btn sm" data-quickadd="${esc(t.uri)}" data-title="${esc(t.name)}">${icon.plus} Add</button>`
             : `<button class="btn icon plain add-inline" data-add="${esc(t.uri)}" data-title="${esc(t.name)}" aria-label="Add to a playlist">${icon.plus}</button>`}
         </span>
       </div>
       <div class="player"></div>
     </div>`).join('')}</div>`;
-  $$('[data-play]', box).forEach((b) => b.addEventListener('click', () => {
-    const player = b.closest('.trk-wrap').querySelector('.player');
-    player.innerHTML = player.innerHTML ? '' : embed(b.dataset.play);
-  }));
   $$('[data-quickadd]', box).forEach((b) => b.addEventListener('click', async () => {
     b.disabled = true;
     const res = await post(`/api/playlists/${id}/add`, { uris: [b.dataset.quickadd] }).catch(handleError);

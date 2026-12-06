@@ -30,8 +30,49 @@ async function deezer(path) {
   throw new Error('Deezer: rate limited');
 }
 
-/** Related artists for an artist name, cached for two weeks. Returns [] if unknown. */
+/**
+ * Similar artists from Last.fm (built from what its millions of users actually play together),
+ * cached for two weeks under an "lfm:" key. [{ name, match 0..1 }], best first.
+ */
+async function lastfmSimilar(name) {
+  const key = `lfm:${norm(name)}`;
+  const row = getRow.get(key);
+  if (row && Date.now() - row.fetched_at < TTL) return JSON.parse(row.related);
+  const params = new URLSearchParams({
+    method: 'artist.getsimilar', artist: name, autocorrect: '1', limit: '30',
+    api_key: process.env.LASTFM_API_KEY, format: 'json',
+  });
+  const res = await fetch(`https://ws.audioscrobbler.com/2.0/?${params}`);
+  const json = await res.json().catch(() => ({}));
+  if (json.error && json.error !== 6) throw new Error(`Last.fm: ${json.message || json.error}`); // 6 = unknown artist
+  const list = (json.similarartists?.artist || []).map((a) => ({ name: a.name, match: Number(a.match) || 0 }));
+  putRow.run(key, JSON.stringify(list), Date.now());
+  return list;
+}
+
+/**
+ * Related artists for an artist name, best first: [{ name, fans, id? }].
+ * With a Last.fm key, Last.fm's list leads (it's based on real co-listening) and Deezer's
+ * fills in fan counts and extra names; without one, Deezer's list alone.
+ */
 export async function relatedFor(name) {
+  const fromDeezer = await deezerRelated(name);
+  if (!process.env.LASTFM_API_KEY) return fromDeezer;
+  let fromLastfm = [];
+  try { fromLastfm = await lastfmSimilar(name); } catch (err) { console.error(err.message); return fromDeezer; }
+  if (!fromLastfm.length) return fromDeezer;
+  const merged = new Map();
+  const add = (k, entry, s) => {
+    const prev = merged.get(k);
+    merged.set(k, { ...(prev || {}), ...entry, s: (prev?.s || 0) + s, fans: entry.fans || prev?.fans || 0 });
+  };
+  fromLastfm.forEach((a, i) => add(norm(a.name), { name: a.name }, 1.0 * (0.4 + 0.6 * a.match) * (1 - i / (fromLastfm.length * 2))));
+  fromDeezer.forEach((a, i) => add(norm(a.name), { ...a, name: merged.get(norm(a.name))?.name || a.name }, 0.5 * (1 - i / fromDeezer.length)));
+  return [...merged.values()].sort((a, b) => b.s - a.s).slice(0, 35).map(({ s, ...a }) => a);
+}
+
+/** Deezer's related artists for an artist name, cached for two weeks. Returns [] if unknown. */
+async function deezerRelated(name) {
   const key = norm(name);
   const row = getRow.get(key);
   if (row && Date.now() - row.fetched_at < TTL) return JSON.parse(row.related);
@@ -213,3 +254,27 @@ export async function spotifyTrackFor(client, artistName, knownTrackIds, { deeze
 }
 
 export { mapLimit };
+
+// 30-second previews. Spotify stopped giving new apps preview clips; Deezer still does.
+// Deezer's clip links are signed and expire, so they're only kept in memory for a few hours.
+const previews = new Map(); // "artist|title" -> { at, value }
+const PREVIEW_TTL = 3 * 3_600_000;
+
+/** A playable 30-second clip for this song, or null if Deezer doesn't have it. */
+export async function previewFor(artist, title) {
+  const a = norm(artist || ''), want = titleKey(title || '');
+  if (!a || !want) return null;
+  const key = `${a}|${want}`;
+  const hit = previews.get(key);
+  if (hit && Date.now() - hit.at < PREVIEW_TTL) return hit.value;
+  const q = `artist:"${String(artist).replace(/"/g, '')}" track:"${String(title).replace(/\s*[([（【].*$/, '').replace(/"/g, '')}"`;
+  const res = await deezer(`/search?q=${encodeURIComponent(q)}&limit=10`);
+  const items = (res.data || []).filter((t) => t.preview && norm(t.artist?.name || '') === a);
+  const best = items.find((t) => titleKey(t.title_short || t.title) === want)
+    || items.find((t) => titleKey(t.title).startsWith(want) || want.startsWith(titleKey(t.title_short || t.title)))
+    || null;
+  const value = best ? { url: best.preview, title: best.title, artist: best.artist.name } : null;
+  if (previews.size > 5000) previews.clear();
+  previews.set(key, { at: Date.now(), value });
+  return value;
+}

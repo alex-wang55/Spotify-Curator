@@ -736,3 +736,17 @@ kbd {
 .btn.danger-text:hover { background: #fbe5e0; color: var(--tomato); }
 .soft-note { margin: 10px 0 0; font-size: 13.5px; color: #8a5a08; background: #fdf3e2; border: 1px solid #f1dcb5; padding: 8px 12px; border-radius: 10px; }
 .menu button { white-space: nowrap; }
+
+/* ---- previews: progress ring around the play button while a clip plays ---- */
+[data-play] { position: relative; }
+[data-play].on::before {
+  content: ""; position: absolute; inset: -3px; border-radius: 50%; pointer-events: none;
+  background: conic-gradient(var(--accent, #e8553d) calc(var(--p, 0) * 360deg), transparent 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px));
+          mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px));
+}
+.btn.icon[data-play] { border-radius: 50%; }
+.btn.icon[data-play].on { color: var(--text); background: var(--surface-2, rgba(0,0,0,.05)); }
+[data-play].loading .i { animation: pv-pulse .8s ease-in-out infinite alternate; }
+@keyframes pv-pulse { from { opacity: .35; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { [data-play].loading .i { animation: none; } }
