@@ -34,7 +34,7 @@ If you connected Spotify before playlist features were added, reconnect once (Pl
 
 **Genres come from MusicBrainz or Last.fm:** Spotify no longer returns artist genres (or popularity scores) to new apps. The first time you connect, Deep Cuts looks up each of your artists on MusicBrainz (free, no key, about a minute for 80 artists) and caches the results, and the page fills in as they arrive. For faster lookups and better tags, add a free Last.fm key as `LASTFM_API_KEY` in `.env`. Because popularity is gone too, the Mainstream score is hidden for real accounts.
 
-**Similar artists come from Deezer, or Last.fm if you add a key:** "For you" seeds mostly from what you play now (your last ~50 plays, your 4-week top artists and songs you've liked recently; all-time favourites count only a little), gathers their related artists, and ranks candidates by how many of your current favourites point to them, with a boost when the candidate's own related artists point back. Anyone you've already saved or marked "Not for me" is left out, and very famous artists you've never saved a song by are ranked lower. Each pick is one of the artist's popular songs you haven't heard. Related artists come from Deezer (public, no key); with `LASTFM_API_KEY` set in `.env`, Last.fm's similar artists (built from what its users play together) lead and Deezer's fill in.
+**Similar artists come from Deezer and ListenBrainz (no keys needed):** "For you" seeds mostly from what you play now (your last ~50 plays, your 4-week top artists and songs you've liked recently; all-time favourites count only a little), gathers their related artists, and ranks candidates by how many of your current favourites point to them, with a boost when the candidate's own related artists point back. Anyone you've already saved or marked "Not for me" is left out, and very famous artists you've never saved a song by are ranked lower. Each pick is one of the artist's popular songs you haven't heard. Deezer's related artists lead, and ListenBrainz's similar artists (built from what real listeners play in the same sessions) confirm them: names on both lists move up. ListenBrainz needs MusicBrainz artist ids, which are looked up slowly in the background (about one every 2 seconds) and cached, so it joins in from the second visit on.
 
 **Previews:** the play button on a song plays a 30-second clip from Deezer (Spotify no longer gives new apps preview clips). If Deezer has no clip, Spotify's own player opens under the song instead.
 
@@ -52,7 +52,7 @@ src/auth.js     scrypt password hashing, hashed session tokens, rate limiting
 src/spotify.js  OAuth + read-only Spotify Web API client
 src/engine.js   listening analysis, recommendations, genre map
 src/genres.js   artist genre lookups (Last.fm / MusicBrainz) with a permanent cache
-src/similar.js  similar artists (Deezer / Last.fm, cached two weeks), song choice, preview clips
+src/similar.js  similar artists (Deezer + ListenBrainz, cached two weeks), song choice, preview clips
 src/demo.js     fake catalog for demo mode
 src/db.js       SQLite schema (node:sqlite, no native deps)
 public/         landing page, app page, styles, client script

@@ -1,6 +1,6 @@
 // "Similar artists" discovery.
-// Spotify closed its related-artists endpoint to new apps, so we use Deezer's public
-// related-artists data (no key needed) and then find each artist's songs on Spotify.
+// Spotify closed its related-artists endpoint to new apps, so we use ListenBrainz and Deezer
+// public related-artists data (no keys needed) and then find each artist's songs on Spotify.
 import { db } from './db.js';
 
 db.exec(`
@@ -30,45 +30,131 @@ async function deezer(path) {
   throw new Error('Deezer: rate limited');
 }
 
-/**
- * Similar artists from Last.fm (built from what its millions of users actually play together),
- * cached for two weeks under an "lfm:" key. [{ name, match 0..1 }], best first.
- */
-async function lastfmSimilar(name) {
-  const key = `lfm:${norm(name)}`;
+// ---------------------------------------------------------------------------------------------
+// ListenBrainz similar artists (free, no key). Built from what real listeners play in the same
+// sessions, so it's usually a closer match than Deezer's lists. It works on MusicBrainz artist
+// ids, which we look up slowly in the background (MusicBrainz allows about one request a second)
+// and cache. Until an artist's id is known, its list is Deezer's alone.
+// ---------------------------------------------------------------------------------------------
+db.exec(`
+  CREATE TABLE IF NOT EXISTS artist_mbids (
+    artist     TEXT PRIMARY KEY,   -- normalized artist name
+    mbid       TEXT,               -- null when MusicBrainz has no clear match
+    fetched_at INTEGER NOT NULL
+  );
+`);
+const getMbid = db.prepare('SELECT mbid, fetched_at FROM artist_mbids WHERE artist = ?');
+const putMbid = db.prepare('INSERT OR REPLACE INTO artist_mbids (artist, mbid, fetched_at) VALUES (?, ?, ?)');
+const NO_MATCH_RETRY = 30 * 86_400_000;
+const LB_ALGORITHM = 'session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30';
+
+const mbQueue = new Map(); // normalized name -> display name, waiting for an id lookup
+let mbRunning = false;
+
+/** The cached MusicBrainz id for an artist (undefined if not looked up yet, null if none). */
+function cachedMbid(name) {
+  const row = getMbid.get(norm(name));
+  if (!row) return undefined;
+  if (!row.mbid && Date.now() - row.fetched_at > NO_MATCH_RETRY) return undefined;
+  return row.mbid;
+}
+
+/** Queue artists for a background MusicBrainz id lookup. */
+export function requestMbids(names) {
+  for (const n of names) {
+    const k = norm(n);
+    if (!k || mbQueue.has(k) || cachedMbid(n) !== undefined) continue;
+    if (mbQueue.size >= 400) break;
+    mbQueue.set(k, n);
+  }
+  if (!mbRunning && mbQueue.size) runMbQueue();
+}
+
+async function runMbQueue() {
+  mbRunning = true;
+  let failures = 0;
+  try {
+    while (mbQueue.size) {
+      const [k, name] = mbQueue.entries().next().value;
+      const started = Date.now();
+      try {
+        const res = await fetch(`https://musicbrainz.org/ws/2/artist?query=${encodeURIComponent(`artist:"${name.replace(/"/g, '')}"`)}&limit=5&fmt=json`, {
+          headers: { 'User-Agent': `DeepCuts/1.0 ( ${process.env.MUSICBRAINZ_CONTACT || 'self-hosted app'} )`, Accept: 'application/json' },
+        });
+        if (res.status === 503 || res.status === 429) { await sleep(5000); continue; } // busy: retry the same artist
+        if (!res.ok) throw new Error(`MusicBrainz ${res.status}`);
+        const json = await res.json();
+        const good = (json.artists || []).filter((a) => a.score >= 85);
+        const match = good.find((a) => norm(a.name) === k) || (good[0]?.score === 100 ? good[0] : null);
+        putMbid.run(k, match?.id || null, Date.now());
+        failures = 0;
+      } catch (err) {
+        if (++failures >= 5) { console.error('MusicBrainz id lookups paused:', err.message); break; }
+      }
+      mbQueue.delete(k);
+      // Gentle: the genre lookups share MusicBrainz's ~1 request/second allowance.
+      await sleep(Math.max(0, 2000 - (Date.now() - started)));
+    }
+  } finally {
+    mbRunning = false;
+  }
+}
+
+/** ListenBrainz's similar artists for a MusicBrainz id, cached two weeks: [{ name, score }]. */
+async function listenbrainzSimilar(mbid) {
+  const key = `lb:${mbid}`;
   const row = getRow.get(key);
   if (row && Date.now() - row.fetched_at < TTL) return JSON.parse(row.related);
-  const params = new URLSearchParams({
-    method: 'artist.getsimilar', artist: name, autocorrect: '1', limit: '30',
-    api_key: process.env.LASTFM_API_KEY, format: 'json',
-  });
-  const res = await fetch(`https://ws.audioscrobbler.com/2.0/?${params}`);
-  const json = await res.json().catch(() => ({}));
-  if (json.error && json.error !== 6) throw new Error(`Last.fm: ${json.message || json.error}`); // 6 = unknown artist
-  const list = (json.similarartists?.artist || []).map((a) => ({ name: a.name, match: Number(a.match) || 0 }));
+  const res = await fetch(`https://labs.api.listenbrainz.org/similar-artists/json?artist_mbids=${mbid}&algorithm=${LB_ALGORITHM}`);
+  if (!res.ok) throw new Error(`ListenBrainz ${res.status}`);
+  const json = await res.json().catch(() => []);
+  const list = (Array.isArray(json) ? json : []).filter((a) => a?.name).slice(0, 60).map((a) => ({ name: a.name, score: a.score || 0 }));
   putRow.run(key, JSON.stringify(list), Date.now());
   return list;
 }
 
 /**
  * Related artists for an artist name, best first: [{ name, fans, id? }].
- * With a Last.fm key, Last.fm's list leads (it's based on real co-listening) and Deezer's
- * fills in fan counts and extra names; without one, Deezer's list alone.
+ * Once the artist's MusicBrainz id is known, ListenBrainz's list leads and Deezer's fills in
+ * fan counts and extra names; before that, Deezer's list alone.
  */
 export async function relatedFor(name) {
   const fromDeezer = await deezerRelated(name);
-  if (!process.env.LASTFM_API_KEY) return fromDeezer;
-  let fromLastfm = [];
-  try { fromLastfm = await lastfmSimilar(name); } catch (err) { console.error(err.message); return fromDeezer; }
-  if (!fromLastfm.length) return fromDeezer;
+  const mbid = cachedMbid(name);
+  if (mbid === undefined) { requestMbids([name]); return fromDeezer; }
+  if (!mbid) return fromDeezer;
+  let fromLb = [];
+  try { fromLb = await listenbrainzSimilar(mbid); } catch (err) { console.error('ListenBrainz:', err.message); return fromDeezer; }
+  if (!fromLb.length) return fromDeezer;
+  const top = fromLb[0].score || 1;
   const merged = new Map();
   const add = (k, entry, s) => {
     const prev = merged.get(k);
     merged.set(k, { ...(prev || {}), ...entry, s: (prev?.s || 0) + s, fans: entry.fans || prev?.fans || 0 });
   };
-  fromLastfm.forEach((a, i) => add(norm(a.name), { name: a.name }, 1.0 * (0.4 + 0.6 * a.match) * (1 - i / (fromLastfm.length * 2))));
-  fromDeezer.forEach((a, i) => add(norm(a.name), { ...a, name: merged.get(norm(a.name))?.name || a.name }, 0.5 * (1 - i / fromDeezer.length)));
-  return [...merged.values()].sort((a, b) => b.s - a.s).slice(0, 35).map(({ s, ...a }) => a);
+  // Deezer's list leads; ListenBrainz mostly confirms (names on both move up). Its own extra names
+  // count for less, because the top of its lists leans toward the biggest stars.
+  fromDeezer.forEach((a, i) => add(norm(a.name), a, 1 - (i / fromDeezer.length) * 0.7));
+  fromLb.forEach((a, i) => {
+    const k = norm(a.name);
+    const w = (0.4 + 0.6 * Math.sqrt(a.score / top)) * (1 - i / (fromLb.length * 2));
+    add(k, { name: merged.get(k)?.name || a.name }, merged.has(k) ? 0.6 * w : 0.15 * w);
+  });
+  return [...merged.values()].sort((a, b) => b.s - a.s).slice(0, 40).map(({ s, ...a }) => a);
+}
+
+/**
+ * How many fans an artist has on Deezer (a stand-in for how famous they are, since Spotify no
+ * longer shares popularity). Cached two weeks; 0 if unknown.
+ */
+async function fansFor(name) {
+  const key = norm(name);
+  const row = getRow.get(`fans:${key}`);
+  if (row && Date.now() - row.fetched_at < TTL) return JSON.parse(row.related);
+  const found = await deezer(`/search/artist?q=${encodeURIComponent(name)}&limit=5`);
+  const fans = (found.data || []).find((a) => norm(a.name) === key)?.nb_fan || 0;
+  putRow.run(`fans:${key}`, JSON.stringify(fans), Date.now());
+  return fans;
 }
 
 /** Deezer's related artists for an artist name, cached for two weeks. Returns [] if unknown. */
@@ -80,6 +166,7 @@ async function deezerRelated(name) {
   const match = (found.data || []).find((a) => norm(a.name) === key);
   let related = [];
   if (match) {
+    putRow.run(`fans:${key}`, JSON.stringify(match.nb_fan || 0), Date.now());
     const rel = await deezer(`/artist/${match.id}/related?limit=25`);
     related = (rel.data || []).map((a) => ({ name: a.name, fans: a.nb_fan || 0, id: a.id }));
   }
@@ -170,6 +257,7 @@ export async function similarCandidates(profile, { library = null, hidden = new 
     for (const v of most) addSeed(v.name, (dated ? 1 : 0.5) * (0.3 + 0.7 * Math.log(1 + by(v)) / Math.log(1 + maxV)));
   }
   const seeds = [...seedW.values()].sort((a, b) => b.w - a.w).slice(0, library ? 40 : 16);
+  requestMbids(seeds.map((x) => x.name)); // so ListenBrainz can join in (background, cached)
 
   const known = new Set([
     ...Object.values(profile.ranges).flatMap((r) => [...r.artists.map((a) => a.name), ...r.tracks.flatMap((t) => t.artists)]),
@@ -194,13 +282,18 @@ export async function similarCandidates(profile, { library = null, hidden = new 
   const ranked = [...cands.values()].sort((a, b) => b.score - a.score);
 
   // Two-way check on the strongest candidates: do *their* related artists include your favourites?
-  const head = ranked.slice(0, 60);
-  const back = await mapLimit(head, 4, (c) => relatedFor(c.name));
+  const head = ranked.slice(0, 80);
+  // ListenBrainz doesn't say how famous an artist is; fill that in from Deezer for the front-runners.
+  const back = await mapLimit(head, 4, async (c) => {
+    if (!c.fans) c.fans = await fansFor(c.name).catch(() => 0);
+    return relatedFor(c.name);
+  });
   head.forEach((c, i) => {
     // Weighted by how much you play each of those favourites now.
     const links = (back[i] || []).map((r) => seedW.get(norm(r.name))).filter(Boolean);
     c.backLinks = links.length;
-    c.score *= 1 + 0.25 * links.reduce((s, l) => s + Math.min(l.w, 1.5), 0);
+    // Capped: big names sit in everyone's lists, so they collect back-links without being a closer match.
+    c.score *= Math.min(2.5, 1 + 0.25 * links.reduce((s, l) => s + Math.min(l.w, 1.5), 0));
     // A one-way link (none of the people you play list them back) is weaker evidence.
     if (!links.length) c.score *= 0.6;
   });
@@ -220,7 +313,7 @@ export async function similarCandidates(profile, { library = null, hidden = new 
 }
 
 // Remixes, sped-up/slowed edits, live and instrumental versions: we want the original recording.
-const ALT = /\b(remix|sped up|slowed|reverb|live|instrumental|acapella|a cappella|karaoke|edit)\b/i;
+const ALT = /\b(remix|sped up|slowed|reverb|live|instrumental|acapella|a cappella|karaoke|edit|mashup|colors show|session|cover)\b/i;
 const titleKey = (s) => norm(String(s).replace(/\s*[([（【].*$/, '').replace(/\s+-\s+.*$/, ''));
 
 /**
