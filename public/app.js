@@ -470,7 +470,13 @@ async function loadRecs() {
   if (data.needsScopes) return (box.innerHTML = reconnectPanel('To find songs you haven\'t heard, Deep Cuts needs to see your liked songs and playlists.'));
   if (!unheard) {
     $('#mix').innerHTML = Object.entries(KIND).filter(([k]) => data.mix[k]).map(([k, v]) =>
-      `<span><span class="dot" style="--c:${v.c}"></span><b>${data.mix[k]}</b> ${v.label}</span>`).join('');
+      `<span><span class="dot" style="--c:${v.c}"></span><b>${data.mix[k]}</b> ${v.label}</span>`).join('') +
+      (data.learned && (data.learned.kept || data.learned.skipped)
+        ? `<span class="learned" title="Artists from earlier picks that you liked or added to a playlist, or marked Not for me">Learning from ${[
+          data.learned.kept ? `<b>${data.learned.kept}</b> you kept` : '',
+          data.learned.skipped ? `<b>${data.learned.skipped}</b> you skipped` : '',
+        ].filter(Boolean).join(' and ')}</span>`
+        : '');
   }
   const tracks = data.tracks.filter((t) => !state.dismissed.has(t.id));
   state.currentRecs = tracks;
@@ -796,6 +802,7 @@ async function renderPlaylists(el) {
       <div><h1>Playlists</h1><p>${lists.length} playlists and ${state.likedCount} liked songs. Open one to clean it up or find songs that fit.</p>${state.playlistNotice ? `<p class="soft-note">${esc(state.playlistNotice)}</p>` : ''}</div>
       <button class="btn dark" id="newPl">${icon.plus} New playlist</button>
     </div>
+    <div id="weeklyBox" class="rv"></div>
     ${mine.length ? `<h3 class="sub-h rv">Made by you</h3><div class="pl-grid">${mine.map(card).join('')}</div>` : ''}
     ${others.length ? `<h3 class="sub-h rv" style="margin-top:34px">Following</h3><p class="t3 rv" style="margin:-2px 0 0;font-size:13.5px">Spotify only lets apps like this one read playlists you made, so these open in Spotify.</p><div class="pl-grid">${others.map(card).join('')}</div>` : ''}
     ${!lists.length ? '<div class="panel empty">No playlists yet. Make one, or save picks from For you.</div>' : ''}`;
@@ -806,7 +813,51 @@ async function renderPlaylists(el) {
     const res = await post('/api/playlists', { name }).catch(handleError);
     if (res) { toast(`Created "${res.playlist.name}"`); state.playlists = null; openPlaylist(res.playlist.id); }
   });
+  renderWeekly($('#weeklyBox', el));
   reveal(el);
+}
+
+// "Deep Cuts Weekly": a playlist in your Spotify with fresh picks every week.
+async function renderWeekly(box, status = null) {
+  if (!box) return;
+  status = status || await api('/api/weekly').catch(() => null);
+  if (!status) return (box.innerHTML = '');
+  const day = (t) => new Date(t).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+  const url = safeUrl(status.url);
+  const busy = status.running;
+  const info = !status.enabled
+    ? 'A playlist in your Spotify with 30 fresh picks, swapped out every week. Changes as your listening does.'
+    : busy ? 'Picking songs and updating it now…'
+    : status.refreshedAt ? `Updated ${day(status.refreshedAt)}. Next update ${day(status.nextAt)}, while Deep Cuts is running.`
+    : 'Turned on. The first picks are on the way.';
+  box.innerHTML = `
+    <div class="weekly ${status.enabled ? 'on' : ''}">
+      <div class="wk-mark" aria-hidden="true">${icon.shuffle}</div>
+      <div class="wk-txt">
+        <h3>Deep Cuts Weekly</h3>
+        <p>${esc(info)}</p>
+        ${status.error ? `<p class="wk-err">Last update failed: ${esc(status.error)}</p>` : ''}
+      </div>
+      <div class="wk-acts">
+        ${status.enabled ? `
+          ${url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open in Spotify ${icon.out}</a>` : ''}
+          <button class="btn" data-wk="refresh" ${busy ? 'disabled' : ''}>Refresh now</button>
+          <button class="btn plain" data-wk="off" ${busy ? 'disabled' : ''}>Turn off</button>`
+        : `<button class="btn dark" data-wk="on">Turn on</button>`}
+      </div>
+    </div>`;
+  $$('[data-wk]', box).forEach((b) => b.addEventListener('click', async () => {
+    const act = b.dataset.wk;
+    $$('[data-wk]', box).forEach((x) => (x.disabled = true));
+    if (act !== 'off') renderWeekly(box, { ...status, enabled: true, running: true, error: null });
+    const res = await (act === 'refresh' ? post('/api/weekly/refresh', {}) : post('/api/weekly', { enabled: act === 'on' })).catch(handleError);
+    if (res) {
+      toast(act === 'off' ? 'Weekly playlist turned off. It stays in Spotify, it just stops updating.'
+        : act === 'on' ? 'Deep Cuts Weekly is in your Spotify.' : 'Fresh picks are in.');
+      state.playlists = null;
+    }
+    renderWeekly(box, res || null);
+  }));
 }
 
 async function openPlaylist(id) {

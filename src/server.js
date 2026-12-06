@@ -14,6 +14,8 @@ const engine = await import('./engine.js');
 const genreLookup = await import('./genres.js');
 const library = await import('./library.js');
 const similar = await import('./similar.js');
+const taste = await import('./taste.js');
+const weekly = await import('./weekly.js');
 
 const app = express();
 app.set('trust proxy', 'loopback');
@@ -211,16 +213,26 @@ app.get('/api/profile', requireUser, requireSpotify, wrap(async (req, res) => {
   res.json({ ...engine.publicProfile(profile), enrich: enrichStatus(req.user.id) });
 }));
 
-app.get('/api/recommendations', requireUser, requireSpotify, wrap(async (req, res) => {
-  const profile = await profileFor(req.user.id, req.spotify);
-  const adventure = Math.max(0, Math.min(100, Number(req.query.adventure ?? 40)));
+/** Picks for a user: shared by "For you" and the weekly playlist. Logs them so we can learn what you keep. */
+async function picksFor(userId, client, { adventure = 40 } = {}) {
+  const profile = await profileFor(userId, client);
   // Your saved music makes picks noticeably better, but picks still work without it.
   let lib = null;
-  if (!req.spotify.isDemo && req.spotify.scopes?.has('user-library-read')) {
-    lib = await library.libraryFor(req.user.id, req.spotify, profile).catch((err) => { console.error('library:', err.message); return null; });
+  if (!client.isDemo && client.scopes?.has('user-library-read')) {
+    lib = await library.libraryFor(userId, client, profile).catch((err) => { console.error('library:', err.message); return null; });
   }
-  const hidden = library.hiddenFor(req.user.id);
-  res.json(await engine.recommend(req.spotify, profile, { adventure, library: lib, hidden: hidden.artists }));
+  const hidden = library.hiddenFor(userId);
+  const signals = client.isDemo ? null : taste.tasteSignals(userId, lib, hidden.artists);
+  const result = await engine.recommend(client, profile, { adventure, library: lib, hidden: hidden.artists, taste: signals });
+  if (!client.isDemo) {
+    try { taste.logPicks(userId, result.tracks); } catch (err) { console.error('rec log:', err.message); }
+  }
+  return { ...result, learned: signals ? { kept: signals.kept.length, skipped: signals.skipped.length } : null };
+}
+
+app.get('/api/recommendations', requireUser, requireSpotify, wrap(async (req, res) => {
+  const adventure = Math.max(0, Math.min(100, Number(req.query.adventure ?? 40)));
+  res.json(await picksFor(req.user.id, req.spotify, { adventure }));
 }));
 
 // "Not for me": hide an artist (from New artists) or a single song (from From your artists).
@@ -404,6 +416,19 @@ app.post('/api/playlists', ...playlistApi, wrap(async (req, res) => {
   res.json({ playlist: { ...library.summarizePlaylist(created, created.owner?.id), count: uris.length, mine: true } });
 }));
 
+// ---------- Deep Cuts Weekly ----------
+app.get('/api/weekly', requireUser, (req, res) => res.json(weekly.weeklyStatus(req.user.id)));
+app.post('/api/weekly', ...playlistApi, wrap(async (req, res) => {
+  const status = await weekly.setWeekly(req.user.id, req.body.enabled === true);
+  library.forgetLibrary(req.user.id);
+  res.json(status);
+}));
+app.post('/api/weekly/refresh', ...playlistApi, wrap(async (req, res) => {
+  const status = await weekly.refreshWeekly(req.user.id);
+  library.forgetLibrary(req.user.id);
+  res.json(status);
+}));
+
 // Songs by artists you already listen to that aren't in your library yet.
 app.get('/api/unheard', ...playlistApi, wrap(async (req, res) => {
   const { profile, lib } = await libraryOf(req);
@@ -427,6 +452,17 @@ app.use((err, _req, res, _next) => {
 const server = app.listen(Number(process.env.PORT), '127.0.0.1', () => {
   console.log(`Deep Cuts running at ${process.env.APP_URL}`);
   if (!spotify.isConfigured()) console.log('Spotify keys not set: only demo mode is available. See README.md.');
+  // Weekly playlists refresh in the background while the server runs.
+  weekly.initWeekly({
+    clientFor,
+    picksFor: async (userId, client) => (await picksFor(userId, client)).tracks,
+    // Is this playlist still in your library? null when we can't tell (then we keep using it).
+    inLibrary: async (userId, client, id) => {
+      const lib = await library.libraryFor(userId, client, await profileFor(userId, client), { force: true });
+      if (lib.notice || !lib.playlists.length) return null; // list is an older saved copy, or empty: can't tell
+      return lib.playlists.some((p) => p.id === id);
+    },
+  });
 });
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {

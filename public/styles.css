@@ -750,3 +750,29 @@ kbd {
 [data-play].pv-wait .i { animation: pv-pulse .8s ease-in-out infinite alternate; }
 @keyframes pv-pulse { from { opacity: .35; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { [data-play].pv-wait .i { animation: none; } }
+
+/* ---- "For you": what we've learned from earlier picks ---- */
+.mix .learned { margin-left: auto; color: var(--text-3); }
+@media (max-width: 720px) { .mix .learned { margin-left: 0; } }
+
+/* ---- Deep Cuts Weekly card (Playlists) ---- */
+.weekly {
+  display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 18px;
+  margin: 8px 0 30px; padding: 18px 20px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface);
+}
+.weekly.on { border-color: var(--line-2); box-shadow: var(--shadow-sm); }
+.weekly .wk-mark {
+  width: 48px; height: 48px; border-radius: 12px; display: grid; place-items: center;
+  background: var(--surface-2); color: var(--text-2);
+}
+.weekly.on .wk-mark { background: var(--ink); color: #fff; }
+.weekly .wk-mark .i { width: 22px; height: 22px; }
+.weekly h3 { margin: 0 0 3px; font-size: 16px; letter-spacing: -.01em; }
+.weekly p { margin: 0; color: var(--text-2); font-size: 13.5px; line-height: 1.45; }
+.weekly .wk-err { color: var(--danger, #b42318); margin-top: 4px; }
+.weekly .wk-acts { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.weekly .wk-acts .btn .i { width: 14px; height: 14px; }
+@media (max-width: 720px) {
+  .weekly { grid-template-columns: auto 1fr; }
+  .weekly .wk-acts { grid-column: 1 / -1; justify-content: flex-start; }
+}

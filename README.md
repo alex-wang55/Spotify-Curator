@@ -38,6 +38,10 @@ If you connected Spotify before playlist features were added, reconnect once (Pl
 
 **Previews:** the play button on a song plays a 30-second clip from Deezer (Spotify no longer gives new apps preview clips). If Deezer has no clip, Spotify's own player opens under the song instead.
 
+**Learns from what you keep:** every similar artist "For you" shows is remembered with the favourites that led to it. If that artist later turns up in your liked songs or your own playlists, it counts as kept: it becomes a seed for future picks and the favourites behind it count for more. Artists you mark "Not for me" count against the favourites that suggested them.
+
+**Deep Cuts Weekly:** turn it on from the Playlists page and you get a private playlist in your Spotify with 30 fresh picks, swapped out every 7 days. The server checks hourly, so it updates as long as Deep Cuts is running (if the computer was off, it catches up shortly after the next start). Turning it off keeps the playlist; it just stops updating. If you delete it in Spotify, the next update makes a new one.
+
 **Why recommendations are home-grown:** Spotify no longer gives new apps access to its `/recommendations`, related-artists, or audio-features endpoints. Deep Cuts builds picks itself from your top artists' genres, a genre-neighbour map, and Spotify search.
 
 ## Deploying
@@ -49,10 +53,12 @@ Set `APP_URL` to your public `https://` address and add `<APP_URL>/callback` as 
 ```
 src/server.js   routes: accounts, sessions, Spotify OAuth, API
 src/auth.js     scrypt password hashing, hashed session tokens, rate limiting
-src/spotify.js  OAuth + read-only Spotify Web API client
+src/spotify.js  OAuth + Spotify Web API client (reads your music, edits your playlists)
 src/engine.js   listening analysis, recommendations, genre map
 src/genres.js   artist genre lookups (Last.fm / MusicBrainz) with a permanent cache
 src/similar.js  similar artists (Deezer + ListenBrainz, cached two weeks), song choice, preview clips
+src/taste.js    learning from picks you kept or skipped
+src/weekly.js   the Deep Cuts Weekly playlist and its hourly refresh check
 src/demo.js     fake catalog for demo mode
 src/db.js       SQLite schema (node:sqlite, no native deps)
 public/         landing page, app page, styles, client script

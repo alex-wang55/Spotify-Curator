@@ -142,6 +142,18 @@ export function createClient(accessToken) {
         return playlistCall('DELETE', id, { body: { tracks: entries } }); // older body shape
       }
     },
+    /** Swap a playlist's whole contents for these songs (up to 100). */
+    async replacePlaylistItems(id, uris) {
+      try {
+        return await playlistCall('PUT', id, { body: { uris } });
+      } catch (err) {
+        if (![400, 403, 405].includes(err.status)) throw err;
+        // Replacing in one go was refused: remove what's there, then add the new songs.
+        const current = (await this.playlistItems(id, 500)).map((it) => (it.track || it.item)?.uri).filter(Boolean);
+        for (let i = 0; i < current.length; i += 100) await this.removeFromPlaylist(id, current.slice(i, i + 100));
+        return uris.length ? this.addToPlaylist(id, uris) : null;
+      }
+    },
     // "Deleting" a playlist on Spotify means removing it from your library (unfollowing it).
     async unfollowPlaylist(id) {
       try {

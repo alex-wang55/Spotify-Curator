@@ -367,14 +367,14 @@ function weightedSample(items, n, weightOf) {
  * (via Deezer's related-artists data); the adventure dial trades those for deeper cuts,
  * neighbouring genres and wildcards. Demo accounts use genre search only.
  */
-export async function recommend(client, profile, { adventure = 40, library = null, hidden = new Set() } = {}) {
+export async function recommend(client, profile, { adventure = 40, library = null, hidden = new Set(), taste = null } = {}) {
   const a = adventure;
   const TOTAL = 24;
   const avoidNames = new Set([...(library?.artistNorms || []), ...hidden]);
   if (client.isDemo) return recommendByGenre(client, profile, { adventure: a });
 
   let cands = [];
-  try { cands = await similarCandidates(profile, { library, hidden }); } catch (err) { console.error('similar artists:', err.message); }
+  try { cands = await similarCandidates(profile, { library, hidden, taste }); } catch (err) { console.error('similar artists:', err.message); }
   if (cands.length < 8) return recommendByGenre(client, profile, { adventure: a, avoidNames });
 
   // How many slots go to similar artists: all of them up to the middle of the dial, ~40% at the far end.

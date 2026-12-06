@@ -224,7 +224,7 @@ async function mapLimit(items, limit, fn) {
  *
  * Excludes every artist the user already listens to or has saved, and any they've hidden.
  */
-export async function similarCandidates(profile, { library = null, hidden = new Set() } = {}) {
+export async function similarCandidates(profile, { library = null, hidden = new Set(), taste = null } = {}) {
   const seedW = new Map();
   const addSeed = (name, w) => {
     const k = norm(name);
@@ -255,6 +255,12 @@ export async function similarCandidates(profile, { library = null, hidden = new 
     const most = vals.sort((a, b) => by(b) - by(a)).slice(0, 24).filter((v) => by(v) > (dated ? 0.3 : 0));
     const maxV = most.length ? by(most[0]) : 1;
     for (const v of most) addSeed(v.name, (dated ? 1 : 0.5) * (0.3 + 0.7 * Math.log(1 + by(v)) / Math.log(1 + maxV)));
+  }
+  // ...and what you did with earlier picks: artists you kept become seeds themselves, and the
+  // favourites that led to keepers (or to "Not for me"s) count for more (or less).
+  if (taste) {
+    for (const name of taste.kept.slice(-15)) addSeed(name, 1.2);
+    for (const [k, s] of seedW) s.w *= taste.seedAdjust.get(k) ?? 1;
   }
   const seeds = [...seedW.values()].sort((a, b) => b.w - a.w).slice(0, library ? 40 : 16);
   requestMbids(seeds.map((x) => x.name)); // so ListenBrainz can join in (background, cached)
